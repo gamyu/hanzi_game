@@ -6307,23 +6307,39 @@ function readAloudUnavailableReason() {
   return "服务器未开启语音评测，这个浏览器也不支持语音识别";
 }
 
+// Pause only: the single <audio> element stays, since it is the one the
+// first tap unlocked for iOS auto-play.
 function stopSpeech() {
   if (!ttsAudio) return;
   try { ttsAudio.pause(); } catch (e) {}
-  ttsAudio = null;
 }
 
-// Play the reading, then call done() once (ended, error, or a safety timeout).
+// Play the reading, then call done() once (ended, error, a real pause, or a
+// safety timeout). The element is reused, so a pause event queued by
+// speakChar() stopping the previous clip is ignored (play() has already
+// cleared .paused by the time it is delivered).
 function speakCharThen(char, done) {
   speakChar(char);
   const audio = ttsAudio;
   let called = false;
-  const finish = () => { if (called) return; called = true; done(); };
+  let timer = null;
+  const onPause = () => setTimeout(() => { if (audio.paused) finish(); }, 0);
+  const finish = () => {
+    if (called) return;
+    called = true;
+    clearTimeout(timer);
+    if (audio) {
+      audio.removeEventListener("ended", finish);
+      audio.removeEventListener("error", finish);
+      audio.removeEventListener("pause", onPause);
+    }
+    done();
+  };
   if (!audio) { finish(); return; }
-  audio.addEventListener("ended", finish, { once: true });
-  audio.addEventListener("error", finish, { once: true });
-  audio.addEventListener("pause", () => setTimeout(finish, 0), { once: true });
-  setTimeout(finish, 9000);
+  audio.addEventListener("ended", finish);
+  audio.addEventListener("error", finish);
+  audio.addEventListener("pause", onPause);
+  timer = setTimeout(finish, 9000);
 }
 
 function closeReadAloudRecorder() {
