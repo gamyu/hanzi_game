@@ -1880,10 +1880,14 @@ let CSRF_TOKEN = "{{ csrf_token() }}";
   window.fetch = function(url, opts) {
     opts = opts || {};
     const method = (opts.method || "GET").toUpperCase();
+    const urlText = typeof url === "string" ? url : String((url && url.url) || "");
+    if (urlText.startsWith("/api/")) {
+      // Lets the server refuse counted work from tabs still running old JS.
+      opts.headers = Object.assign({}, opts.headers, {"X-Client-Version": "attempts-1"});
+    }
     if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
       opts.headers = Object.assign({}, opts.headers, {"X-CSRF-Token": CSRF_TOKEN});
     }
-    const urlText = typeof url === "string" ? url : String((url && url.url) || "");
     return _origFetch.call(this, url, opts).then(res => {
       if (urlText.startsWith("/api/")) handleGlobalApiResponse(urlText, res);
       return res;
@@ -2499,7 +2503,21 @@ async function deliverAttemptReport(q, payload, options = {}) {
       if (data && data.attempt_status) q.attempt_status = data.attempt_status;
       return data;
     }
-    if (!isAttemptInOutbox(id)) return null;
+    if (!isAttemptInOutbox(id)) {
+      // Another tab's flush delivered (and removed) this entry, so its reply is
+      // not here. /api/streak is idempotent: ask again for the stored result.
+      const again = await sendStreakEntry(Object.assign({ attempt_id: q.attempt_id }, payload));
+      if (!again.ok) {
+        if (!options.waitForAck || !isCurrent()) return null;
+        enqueueOutbox(Object.assign({ attempt_id: q.attempt_id }, payload));
+        continue;
+      }
+      clearOutboxWaitUI(options.statusEl);
+      // Stored result: take its streak/coin numbers without replay notices.
+      applyStreakResponse(Object.assign({}, again.data, { source: "other_tab" }));
+      if (again.data && again.data.attempt_status) q.attempt_status = again.data.attempt_status;
+      return again.data;
+    }
     if (!r.failure) continue;  // queued after that flush finished: flush again
     if (!options.waitForAck || !isCurrent()) return null;
     showOutboxWaitUI(options.statusEl, r.failure);
@@ -2588,6 +2606,7 @@ async function reportUnansweredGameQuestion(options = {}) {
   const payload = { correct: false, unanswered: true, answer: "" };
   if (options.keepalive) {
     sendAttemptReportKeepalive(q, payload);
+    q._leftUnanswered = true;  // pageshow (back/forward cache) offers 继续
     return true;
   }
   const hint = document.getElementById("hintArea");
@@ -3063,6 +3082,10 @@ async function saveScore() {
   state.correctAnswers = 0;
   state.wrongItems = [];
   updateScoreboard();
+  // The server bounds the saved score by settled answers: deliver them first.
+  if (readOutbox().length) {
+    try { await flushStreakOutbox(); } catch (e) {}
+  }
   try {
     await fetch("/api/scores", {
       method: "POST",
@@ -3099,12 +3122,19 @@ function saveScoreAsync() {
   state.wrongItems = [];
   updateScoreboard();
   // Use fetch with keepalive for reliable JSON delivery (sendBeacon may lose Content-Type)
-  fetch("/api/scores", {
+  const send = () => fetch("/api/scores", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
     keepalive: true,
   }).catch(() => {});
+  // The server bounds the saved score by settled answers, so queued answer
+  // reports go first -- unless the page is going away (then send right now).
+  if (document.visibilityState !== "hidden" && readOutbox().length) {
+    flushStreakOutbox().catch(() => {}).finally(send);
+  } else {
+    send();
+  }
 }
 
 async function showScores() {
@@ -3576,6 +3606,12 @@ async function showUserDetail(userId, username) {
     <button class="admin-btn" onclick="adjustUserStreaks(${userId})" style="padding:7px 12px">保存连击</button>
     <span id="adminStreakAdjustMsg_${userId}" style="font-size:12px"></span>
   </div>`;
+  html += `<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-bottom:8px;font-size:13px;background:#f7fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px">
+    <span style="font-weight:700;color:#4a5568">家长密码</span>
+    <span style="color:#718096">${data.user.has_parent_password ? "已设置" : "未设置"}</span>
+    ${data.user.has_parent_password ? `<button class="admin-btn" onclick="resetUserParentPassword(${userId})" style="padding:7px 12px">重置家长密码</button>` : ""}
+    <span id="adminParentPwMsg_${userId}" style="font-size:12px"></span>
+  </div>`;
   html += `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;font-size:13px">
     <span style="padding:4px 10px;background:#ebf8ff;border-radius:6px;color:#2c5282"><strong>游戏:</strong> +${earnedGame}</span>
     <span style="padding:4px 10px;background:#fefcbf;border-radius:6px;color:#744210"><strong>作业:</strong> +${earnedHw}</span>
@@ -3713,6 +3749,29 @@ async function adjustUserCoins(userId) {
   }
   if (msg) { msg.textContent = `已保存 (${data.delta >= 0 ? "+" : ""}${data.delta})`; msg.style.color = "#38a169"; }
   refreshAdminUsers();
+}
+
+async function resetUserParentPassword(userId) {
+  const msg = document.getElementById(`adminParentPwMsg_${userId}`);
+  if (!confirm("确定重置家长密码？重置后家长需要在家长页面用孩子用户名和孩子登录密码重新设置。")) return;
+  if (msg) { msg.textContent = "重置中..."; msg.style.color = "#718096"; }
+  let data = {};
+  try {
+    const res = await fetch(`/api/admin/user/${userId}/parent_password/reset`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    });
+    data = await res.json();
+    if (!res.ok && !data.error) data.error = "重置失败";
+  } catch (e) {
+    data = { error: "网络错误，请重试" };
+  }
+  if (data.error) {
+    if (msg) { msg.textContent = data.error; msg.style.color = "#e53e3e"; }
+    return;
+  }
+  if (msg) { msg.textContent = "已重置，家长可以重新设置家长密码"; msg.style.color = "#38a169"; }
 }
 
 async function adjustUserStreaks(userId) {
@@ -4222,7 +4281,9 @@ function showGameModePicker() {
   state.answering = false;
   state.currentQuestionAttempted = false;
   state.gameModePickerActive = true;
-  if (isRecording) stopRecording();
+  // No read-aloud question on screen any more: release the microphone now.
+  stopRecording();
+  closeReadAloudRecorder();
   const area = document.getElementById("questionArea");
   const opts = document.getElementById("optionsArea");
   const hint = document.getElementById("hintArea");
@@ -4307,6 +4368,9 @@ async function loadQuestion(reuseCurrentQ) {
     document.getElementById("questionArea").innerHTML = `<div style="color:#e53e3e">${escapeHtml(q.error)}</div>`;
     return;
   }
+
+  // An older open question (other tab / closed app) was settled as unanswered.
+  if (q.superseded) applyStreakResponse(q.superseded);
 
   const answerKey = q.answer || q.question;
   if (answerKey) {
@@ -6651,17 +6715,26 @@ function raRetry(sess, data) {
     raResult("");
   }
   raStatus(msg);
-  if (data.verdict === "tone") {
+  const ttsText = readAloudTtsText(q);
+  if (data.verdict === "tone" && ttsText) {
     // Hear the right reading first; a later correct try no longer counts (+1).
-    raLater(sess, () => speakCharThen(q.answer_char || q.question, () => raLater(sess, () => raListen(sess), 400)), 300);
+    raLater(sess, () => speakCharThen(ttsText, () => raLater(sess, () => raListen(sess), 400)), 300);
   } else {
     raLater(sess, () => raListen(sess), 900);
   }
 }
 
+// Audio that says the asked reading: a 多音字 alone would be read by TTS with
+// its default reading, so the server sends a context word (or "" = no audio).
+function readAloudTtsText(q) {
+  if (!q) return "";
+  if (typeof q.tts_text === "string") return q.tts_text;
+  return q.is_polyphonic ? "" : (q.answer_char || q.question || "");
+}
+
 function raFinish(sess, data) {
   const q = sess.q;
-  const targetChar = q.answer_char || q.question;
+  const targetChar = readAloudTtsText(q);
   const hint = document.getElementById("hintArea");
   stopRecording();
   state.answering = false;
@@ -6693,12 +6766,12 @@ function raFinish(sess, data) {
     }
     raResult(`<span style="color:#e53e3e">✗ 读错了</span>`);
     hint.innerHTML = `<span class="wrong-text">读错了!</span><br>${reading}${heard}${wordHint}`;
-    setTimeout(() => { if (state.currentQ === q) speakChar(targetChar); }, 300);
+    if (targetChar) setTimeout(() => { if (state.currentQ === q) speakChar(targetChar); }, 300);
     waitForContinue(loadQuestion, hint, 1800);
   } else {
     raResult("");
     hint.innerHTML = `<span style="color:#975a16;font-weight:700">${escapeHtml(data.asr_message || "这题不计连击")}</span><br>${reading}${heard}${wordHint}`;
-    setTimeout(() => { if (state.currentQ === q) speakChar(targetChar); }, 300);
+    if (targetChar) setTimeout(() => { if (state.currentQ === q) speakChar(targetChar); }, 300);
     waitForContinue(loadQuestion, hint, 1800);
   }
   updateScoreboard();
@@ -6788,7 +6861,7 @@ async function raJudgeWebSpeech(sess, alternatives) {
   const verdict = data.verdict;
   if (verdict === "unclear") { raStatus("没听清，请只读这一个字，再点麦克风"); return; }
   const hint = document.getElementById("hintArea");
-  const targetChar = q.answer_char || q.question;
+  const targetChar = readAloudTtsText(q);
   stopRecording();
   state.answering = false;
   state.currentQuestionAttempted = true;
@@ -6812,7 +6885,7 @@ async function raJudgeWebSpeech(sess, alternatives) {
     const heard = data.heard_pinyin ? `<br><span style="color:#718096">听起来像 ${escapeHtml(data.heard_pinyin)}</span>` : "";
     raResult("");
     hint.innerHTML = `<span style="color:#975a16;font-weight:700">${msg}</span><br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确读音: ${escapeHtml(q.answer)}</span>${heard}${wordHint}${practiceNote}`;
-    setTimeout(() => { if (state.currentQ === q) speakChar(targetChar); }, 300);
+    if (targetChar) setTimeout(() => { if (state.currentQ === q) speakChar(targetChar); }, 300);
     waitForContinue(loadQuestion, hint, 1800);
   }
   updateScoreboard();
@@ -6895,6 +6968,7 @@ async function reportUnansweredHomeworkQuestion(keepalive = false) {
   const payload = { correct: false, unanswered: true, answer: "" };
   if (keepalive) {
     sendAttemptReportKeepalive(ctx.q, payload);
+    ctx.q._leftUnanswered = true;  // pageshow (back/forward cache) offers 继续
   } else {
     // Not revealing anything: one delivery try, the outbox retries later.
     await deliverAttemptReport(ctx.q, payload);
@@ -6975,6 +7049,30 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("online", () => {
   if (state.user) retryOutboxNow();
+});
+// A page restored from the back/forward cache after pagehide reported the
+// open question as unanswered must not show a dead question.
+window.addEventListener("pageshow", event => {
+  if (!event.persisted) return;
+  if (state.user && readOutbox().length) retryOutboxNow();
+  const q = state.currentQ;
+  if (q && q._leftUnanswered && !state.answering) {
+    q._leftUnanswered = false;
+    const hint = document.getElementById("hintArea");
+    if (hint) {
+      hint.innerHTML = `<span class="wrong-text">离开页面时本题已按未答处理。</span>`;
+      waitForContinue(loadQuestion, hint);
+    }
+  }
+  const ctx = currentHomeworkQuestionContext();
+  if (ctx && ctx.q && ctx.q._leftUnanswered && !hwQuiz.answering) {
+    ctx.q._leftUnanswered = false;
+    const hint = document.getElementById("hwQuizHint");
+    if (hint) {
+      hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">离开页面时本题已按未答处理。</span>`;
+      waitForContinue(nextHwQuestion, hint);
+    }
+  }
 });
 
 document.addEventListener("click", async event => {
@@ -7352,7 +7450,8 @@ async function switchToHomeworkView(options = {}) {
   cancelAutoAdvance();
   bumpGameGen();
   bumpHwFlowGen();
-  if (isRecording) stopRecording();
+  stopRecording();
+  closeReadAloudRecorder();  // release the microphone in the homework view
   if (ttsAudio) { try { ttsAudio.pause(); } catch (e) {} }
   state.currentQ = null;
   state.answering = false;
@@ -7732,6 +7831,7 @@ function attachServerAttempts(savedQs, serverQs) {
   return savedQs.map(q => {
     const out = Object.assign({}, q);
     delete out._reported;
+    delete out._leftUnanswered;
     if (!(out.attempt_id && statusById.has(String(out.attempt_id)))) {
       const ids = idsByKey.get(`${out.mode}#${clientAttemptItemKey(out)}`) || [];
       const free = ids.filter(id => !used.has(String(id)));
@@ -8546,13 +8646,25 @@ function showHwSubmitError(message, allowRetry) {
   const hint = document.getElementById("hwQuizHint");
   if (!hint) return;
   hint.innerHTML = `<div style="color:#9b2c2c;font-weight:700">${escapeHtml(message)}</div>`;
-  if (allowRetry) {
+  if (allowRetry === "restart") {
+    // Some questions of this assignment were never answered (e.g. progress
+    // saved by an older version): redo it from the start; answered ones stay.
+    const assignmentId = hwQuiz.assignmentId;
+    const btn = appendContinueButton(() => restartHwQuizFromStart(assignmentId), hint);
+    btn.textContent = "从头再做一遍";
+  } else if (allowRetry) {
     const btn = appendContinueButton(() => finishHwQuiz(), hint);
     btn.textContent = "提交失败，点此重试";
   } else {
     const btn = appendContinueButton(() => hwBackToToday(), hint);
     btn.textContent = "返回作业";
   }
+}
+
+async function restartHwQuizFromStart(assignmentId) {
+  try { localStorage.removeItem(`hwQuiz_saved_${assignmentId}`); } catch(e) {}
+  await clearHwQuizProgressFromServer();
+  startHwQuiz(assignmentId);
 }
 
 async function finishHwQuiz() {
@@ -8628,7 +8740,7 @@ async function finishHwQuiz() {
   }
   if (!res.ok || data.error) {
     hwQuiz.finishing = false;
-    showHwSubmitError(data.error || "提交失败", false);
+    showHwSubmitError(data.error || "提交失败", data.unanswered_count > 0 ? "restart" : false);
     return;
   }
 
@@ -8636,8 +8748,10 @@ async function finishHwQuiz() {
   hwQuiz.submitTimeSpent = 0;
   try { localStorage.removeItem(`hwQuiz_saved_${assignmentId}`); } catch(e) {}
 
-  const total = hwQuiz.totalOriginal;
-  const correct = hwQuiz.correctCount;
+  // The server computes the result from the answered attempts.
+  const total = Number.isFinite(data.total_questions) ? data.total_questions : hwQuiz.totalOriginal;
+  const correct = Number.isFinite(data.correct_answers) ? data.correct_answers : hwQuiz.correctCount;
+  if (Array.isArray(data.wrong_items)) hwQuiz.wrongItems = data.wrong_items;
   showHwResultBasics(
     a => data.book_review_completed ? "该册已复习完" : (data.all_done ? "当天作业已完成" : (a >= 80 ? "太棒了!" : a >= 60 ? "继续努力!" : "需要加油哦!")),
     a => a >= 80 ? "🎉" : a >= 60 ? "💪" : "📚",

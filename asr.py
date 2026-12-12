@@ -204,7 +204,9 @@ def voiced_ms(pcm):
 # Grammar construction and decoding
 # ---------------------------------------------------------------------------
 
-Plan = namedtuple("Plan", "entries target_entry gradable reason")
+# strict: grammar labels that are real readings of the target character (the
+# 多音字 mistakes); the "3rd tone heard as 2nd" allowance never applies to them.
+Plan = namedtuple("Plan", "entries target_entry gradable reason strict", defaults=(frozenset(),))
 
 
 def _gb2312_chars():
@@ -259,15 +261,30 @@ class ReadAloudChecker:
         out.discard(base)
         return sorted(b for b in out if b in self.by_base)
 
-    def _pick(self, label, forbid, taken):
+    def _pick(self, label, forbid, taken, target_base=None, allow_rare=False):
         """A character readable as `label` whose other readings avoid `forbid`
-        (used for distractors; forbid always holds the target pinyin)."""
-        for ch in self.cands.get(label, ()):
-            if ch in taken:
-                continue
-            if forbid & (set(readings(ch)) - {label}):
-                continue
-            return ch
+        (used for distractors; forbid always holds the target pinyin).
+
+        The decoder pronounces a character by its default reading, so only
+        characters whose default reading is `label` are used -- except for a
+        required 多音字 reading (allow_rare) that no such character has. A
+        character that can also be read with the target's syllable is never
+        used for a different syllable (a tone slip must not be heard as a
+        wrong syllable)."""
+        label_base = split_tone(label)[0]
+        for rare_ok in ((False, True) if allow_rare else (False,)):
+            for ch in self.cands.get(label, ()):
+                if ch in taken:
+                    continue
+                rs = readings(ch)
+                if not rs or (rs[0] != label and not rare_ok):
+                    continue
+                if forbid & (set(rs) - {label}):
+                    continue
+                if (target_base and label_base != target_base
+                        and any(split_tone(r)[0] == target_base for r in rs)):
+                    continue
+                return ch
         return None
 
     def plan(self, target_char, target_pinyin):
@@ -315,7 +332,7 @@ class ReadAloudChecker:
             if label in target_readings:
                 # The target entry itself can be read this way: ambiguous.
                 return not required
-            ch = self._pick(label, {py}, set(entries))
+            ch = self._pick(label, {py}, set(entries), base, allow_rare=required)
             if ch is None:
                 return not required
             entries[ch] = label
@@ -340,7 +357,8 @@ class ReadAloudChecker:
         for ch, label in entries.items():
             if ch != target_entry and py in readings(ch):
                 raise AssertionError(f"leaky distractor {ch} for {target_char} {py}")
-        return Plan(entries, target_entry, gradable, reason)
+        strict = frozenset(r for r in other if r != py)
+        return Plan(entries, target_entry, gradable, reason, strict)
 
     def gradable(self, target_char, target_pinyin):
         return self.plan(target_char, target_pinyin).gradable
@@ -377,8 +395,9 @@ class ReadAloudChecker:
             hb, ht = split_tone(label)
             if hb != base:
                 verdict = "wrong"
-            elif ht == tone or (tone == 3 and ht == 2):
-                # An isolated 3rd tone is often realised/decoded as 2nd.
+            elif ht == tone or (tone == 3 and ht == 2 and label not in plan.strict):
+                # An isolated 3rd tone is often realised/decoded as 2nd --
+                # unless that 2nd tone is another reading of a 多音字.
                 verdict = "correct"
             else:
                 verdict = "tone"
@@ -405,9 +424,11 @@ def decide(history, current, gradable):
 
     - correct: +1 only when no tone/wrong try came before (no tone cycling).
     - tone: one retry for practice, then neutral.
-    - wrong: one retry; 'wrong' only when two tries heard the same wrong
-      syllable, otherwise neutral (ASR noise must not break streaks).
-    - unclear: up to MAX_UNCLEAR tries, then neutral.
+    - wrong: one retry; two 'wrong' tries settle 'wrong' (a tone slip
+      followed by a wrong syllable stays neutral).
+    - unclear: up to MAX_UNCLEAR tries, then neutral -- or 'wrong' when an
+      earlier try was already a wrong syllable (mumbling after 再读一次 must
+      not dodge the result a skip would have).
     - questions that are not gradable never end with +1 or a reset.
     """
     tries = list(history) + [current]
@@ -428,12 +449,14 @@ def decide(history, current, gradable):
     if v == "wrong":
         if len(misses) >= 2:
             prev = misses[-2]
-            if gradable and prev.get("v") == "wrong" and prev.get("py") == current.get("py"):
+            if gradable and prev.get("v") == "wrong":
                 return True, "wrong", "wrong_final"
             return True, "neutral", "miss_final"
         return False, None, "wrong_retry"
     unclear = sum(1 for t in tries if t.get("v") not in ("correct", "tone", "wrong"))
     if unclear >= MAX_UNCLEAR:
+        if gradable and any(t.get("v") == "wrong" for t in tries):
+            return True, "wrong", "wrong_then_unclear"
         return True, "neutral", "unclear_final"
     return False, None, "unclear_retry"
 

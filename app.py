@@ -94,7 +94,7 @@ ADMIN_CONTACT_EMAIL = "jinhuanjoy@gmail.com"
 import bcrypt
 import edge_tts
 import hmac as _hmac
-from flask import Flask, Response, g, jsonify, redirect, render_template, request, session, url_for
+from flask import Flask, Response, g, jsonify, make_response, redirect, render_template, request, session, url_for
 from characters import CHARACTERS
 from words import WORDS
 
@@ -1047,6 +1047,9 @@ if not _secret:
 app.secret_key = _secret
 app.config["SESSION_PERMANENT"] = True
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
+# Global request-body cap (largest legit body: the contact form's 5 MB image as
+# base64). Werkzeug enforces it for chunked bodies too and answers 413.
+app.config["MAX_CONTENT_LENGTH"] = 8 * 1024 * 1024
 
 # Behind nginx, trust exactly one X-Forwarded-For hop so request.remote_addr
 # (used by the IP rate limits) is the real client. Only enable this when a
@@ -1199,11 +1202,11 @@ def csrf_protect():
     ct = request.content_type or ""
     if ct.startswith("application/json"):
         return
-    token = (
-        request.headers.get("X-CSRF-Token")
-        or (request.get_json(silent=True) or {}).get("_csrf_token")
-        or request.form.get("_csrf_token")
-    )
+    token = request.headers.get("X-CSRF-Token")
+    if not token and not ct.startswith("multipart/"):
+        # Never parse (and spool to disk) a multipart body before the token
+        # check: multipart posts must carry the header.
+        token = request.form.get("_csrf_token")
     if not token or not _hmac.compare_digest(token, session.get("_csrf_token", "")):
         return jsonify({"error": "CSRF token missing or invalid"}), 403
 
@@ -1251,9 +1254,45 @@ def _rate_key(name: str) -> str:
     return f"{name}:ip{_client_ip()}"
 
 
+def _failure_limited(key: str, max_failures: int, window_seconds: int) -> bool:
+    """True when `key` already has max_failures recorded failures in the
+    current window. Only _record_failure() counts, so successful requests
+    never use up the bucket."""
+    entry = _rate_limit_store.get(key)
+    if entry is None:
+        return False
+    count, start = entry
+    if datetime.now().timestamp() - start > window_seconds:
+        return False
+    return count >= max_failures
+
+
+def _record_failure(key: str, window_seconds: int) -> None:
+    _rate_limited(key, 1 << 30, window_seconds)
+
+
+ADMIN_PW_MAX_FAILURES = 10
+ADMIN_PW_WINDOW = 300
+
+
+def _admin_password_buckets():
+    """Failure buckets for admin-password checks. A logged-in child (the
+    识别有误 correction) only fills its own buckets, never the admin login's."""
+    uid = session.get("user_id")
+    if uid and request.path != "/api/admin/login":
+        return [(f"admin_pw:u{uid}", ADMIN_PW_MAX_FAILURES), (f"admin_pw_corr:{_client_ip()}", 3 * ADMIN_PW_MAX_FAILURES)]
+    return [(f"admin_pw:{_client_ip()}", ADMIN_PW_MAX_FAILURES)]
+
+
 def _admin_password_rate_limited() -> bool:
-    """Shared limiter for every endpoint that checks the admin password."""
-    return _rate_limited(f"admin_pw:{_client_ip()}", 10, 300)
+    """Shared limiter for every endpoint that checks the admin password.
+    Counts failed checks only (see _admin_password_failed)."""
+    return any(_failure_limited(k, n, ADMIN_PW_WINDOW) for k, n in _admin_password_buckets())
+
+
+def _admin_password_failed() -> None:
+    for key, _n in _admin_password_buckets():
+        _record_failure(key, ADMIN_PW_WINDOW)
 
 
 ADMIN_SESSION_SECONDS = 2 * 60 * 60
@@ -2152,6 +2191,9 @@ def _generate_question(grade: str, mode: str) -> dict:
             cw = _find_context_word(correct["char"], correct["pinyin"], grade, 0)
             if cw:
                 q["context_word"] = cw
+        # What the "listen and read again" audio may say: the character, a
+        # word that makes TTS use the asked reading, or "" (no safe audio).
+        q["tts_text"] = _listen_tts_text(correct["char"], correct["pinyin"], grade, 0)
         return q
 
     if mode == "pinyin_typing":
@@ -2486,6 +2528,7 @@ def _generate_lesson_question(grade: str, mode: str, lessons: list) -> dict:
             cw = _find_context_word(correct["char"], correct["pinyin"], grade, ln0)
             if cw:
                 q["context_word"] = cw
+        q["tts_text"] = _listen_tts_text(correct["char"], correct["pinyin"], grade, lessons[0] if lessons else 0)
         return q
 
     return {"error": f"Unknown mode: {mode}"}
@@ -2493,7 +2536,22 @@ def _generate_lesson_question(grade: str, mode: str, lessons: list) -> dict:
 
 @app.route("/")
 def index():
-    return render_template("index.html")
+    resp = make_response(render_template("index.html"))
+    # Always load the current page JS: old cached copies cannot report attempts.
+    resp.headers["Cache-Control"] = "no-store"
+    return resp
+
+
+# The main page sends this header on every request. A tab still running the
+# pre-attempts JS does not, and must reload before starting counted work.
+CLIENT_VERSION_HEADER = "X-Client-Version"
+CLIENT_VERSION = "attempts-1"
+
+
+def _stale_client_response():
+    if request.headers.get(CLIENT_VERSION_HEADER, "") == CLIENT_VERSION:
+        return None
+    return jsonify({"error": STALE_CLIENT_MESSAGE, "stale": True}), 409
 
 
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-\u3400-\u9fff\uf900-\ufaff]+$")
@@ -2578,9 +2636,26 @@ def me():
 # Parental control
 # ---------------------------------------------------------------------------
 
+PARENT_SESSION_SECONDS = 2 * 60 * 60
+
+
 def _current_parent_user_id():
-    """Return the child user_id this session is acting as a parent for, or None."""
-    return session.get("parent_user_id")
+    """Return the child user_id this session is acting as a parent for, or None.
+    Like admin rights, a parent login expires after 2 hours so it does not
+    stay usable on the child's device."""
+    puid = session.get("parent_user_id")
+    if not puid:
+        return None
+    try:
+        parent_at = float(session.get("parent_at") or 0)
+    except (TypeError, ValueError):
+        parent_at = 0
+    now = _time_mod.time()
+    if not parent_at or now - parent_at > PARENT_SESSION_SECONDS or parent_at > now + 60:
+        for key in ("parent_user_id", "parent_child_username", "parent_at"):
+            session.pop(key, None)
+        return None
+    return puid
 
 
 def _active_homework_plans(db, user_id):
@@ -2838,9 +2913,10 @@ def parent_login():
     # Parent session is separate from the child's login session — clear
     # both sides to avoid any confusion between the two roles.
     session.clear()
-    session.permanent = True
+    session.permanent = False
     session["parent_user_id"] = row["id"]
     session["parent_child_username"] = row["username"]
+    session["parent_at"] = _time_mod.time()
     return jsonify({
         "ok": True,
         "child_id": row["id"],
@@ -2880,7 +2956,7 @@ def parent_set_password():
         current_parent_pw = data.get("current_parent_password") or ""
         if not current_parent_pw:
             return jsonify({
-                "error": "已设置家长密码。修改需要输入原家长密码；忘记了请联系管理员重置",
+                "error": "已设置家长密码。修改请先用原家长密码登录后在“修改家长密码”里修改；忘记了请联系管理员在后台重置家长密码",
                 "has_parent_password": True,
                 "needs_current_parent_password": True,
             }), 403
@@ -3460,10 +3536,14 @@ def scores_api():
         # has seen: correct answers are bounded by correctly settled free-play
         # attempts in the last 24 h that earlier score rows haven't used yet,
         # and a correct answer is worth at most 30 points (10 + 2 x combo<=10).
+        # Client-correct answers the server settled neutral (read-aloud
+        # practice without server ASR, a bounded number of judge mismatches)
+        # still count for the history.
         total_questions = min(total_questions, 500)
         seen_row = db.execute(
             """SELECT COUNT(*) AS cnt, MIN(answered_at) AS first_at FROM question_attempts
-               WHERE user_id = %s AND source = 'game' AND status = 'correct'
+               WHERE user_id = %s AND source = 'game'
+                 AND (status = 'correct' OR (status = 'neutral' AND client_correct IS TRUE))
                  AND answered_at > now() - interval '24 hours'""",
             (session["user_id"],),
         ).fetchone()
@@ -3619,7 +3699,7 @@ def _validate_handwriting_ink(data):
 def handwriting():
     if "user_id" not in session and not _is_admin():
         return jsonify({"error": "登录已过期，请重新登录"}), 401
-    if (request.content_length or 0) > HANDWRITING_MAX_BYTES:
+    if request.content_length is None or request.content_length > HANDWRITING_MAX_BYTES:
         return jsonify({"error": "笔画数据太多"}), 413
     # Several requests per submit (one per character cell, two per pinyin
     # cell with a tone mark), so the limit is generous per child.
@@ -3734,6 +3814,7 @@ def recognition_correct_api():
     if not isinstance(data, dict):
         data = {}
     if not _verify_admin_password(_string_value(data.get("admin_password", ""))):
+        _admin_password_failed()
         return jsonify({"error": "管理员密码错误"}), 401
     attempt_id = _parse_attempt_id(data.get("attempt_id"))
     if not attempt_id:
@@ -3934,6 +4015,8 @@ def review_question():
     """Generate a question for a specific wrong-answer item, using its original mode."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
+    if _rate_limited(_rate_key("review_question"), 300, 600):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     data = request.get_json(force=True, silent=True)
     if not isinstance(data, dict):
@@ -3954,6 +4037,8 @@ def review_questions_batch():
     that cannot be built is returned as {error, index})."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
+    if _rate_limited(_rate_key("review_questions"), 30, 600):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     data = request.get_json(force=True, silent=True)
     items = data.get("items") if isinstance(data, dict) else None
     if not isinstance(items, list):
@@ -4237,10 +4322,97 @@ def lessons_api():
     })
 
 
+_STALE_ATTEMPT_PRUNE_SECONDS = 6 * 60 * 60
+_stale_attempt_prune_state = {"at": 0.0}
+_SUPERSEDE_SETTLE_MAX = 20
+
+
+def _prune_stale_attempts(db):
+    """Drop never-answered free-play/preview/review attempts older than three
+    days (also done at startup); runs at most every few hours per process."""
+    now = _time_mod.time()
+    if now - _stale_attempt_prune_state["at"] < _STALE_ATTEMPT_PRUNE_SECONDS:
+        return
+    _stale_attempt_prune_state["at"] = now
+    db.execute(
+        """DELETE FROM question_attempts
+           WHERE status = 'issued' AND source IN ('game', 'preview', 'review')
+             AND created_at < now() - interval '3 days'"""
+    )
+    db.commit()
+
+
+def _reuse_or_supersede_game_attempts(db, user_id, grade, mode, lesson_key):
+    """At most one free-play question is open per user. A displayed question
+    must be answered: reloading, a second tab or killing the app hands back
+    the same open question (same mode/grade/lessons) instead of a fresh one,
+    and any other open question is settled as unanswered (an abandoned
+    counted question breaks the streak, exactly like an in-app exit).
+    Returns (payload_to_reuse_or_None, last_settle_result_or_None)."""
+    rows = db.execute(
+        """SELECT id, mode, grade, expected, meta FROM question_attempts
+           WHERE user_id = %s AND source = 'game' AND status = 'issued'
+           ORDER BY id DESC""",
+        (user_id,),
+    ).fetchall()
+    db.commit()
+    if not rows:
+        return None, None
+    keep = None
+    newest = rows[0]
+    meta = newest["meta"] if isinstance(newest["meta"], dict) else {}
+    if (newest["mode"] == mode and newest["grade"] == grade
+            and meta.get("lessons", "") == lesson_key and isinstance(meta.get("payload"), dict)):
+        keep = newest
+    others = [r for r in rows if keep is None or r["id"] != keep["id"]]
+    last = None
+    for row in others[:_SUPERSEDE_SETTLE_MAX]:
+        outcome = "unanswered"
+        row_meta = row["meta"] if isinstance(row["meta"], dict) else {}
+        if "payload" not in row_meta:
+            outcome = "neutral"  # issued before this rule existed: no penalty
+        elif row["mode"] == "read_aloud" and not _read_aloud_attempt_gradable(row["expected"]):
+            outcome = "neutral"
+        result = _settle_attempt(db, user_id, row["id"], outcome=outcome, note="superseded")
+        if result.get("attempt_status") and (last is None or result.get("streak_broken")):
+            last = result
+    extra = [r["id"] for r in others[_SUPERSEDE_SETTLE_MAX:]]
+    if extra:
+        # Only scripted clients pile up this many; one reset above suffices.
+        db.execute(
+            """UPDATE question_attempts
+               SET status = 'unanswered', answered_at = now(), streak_effect = 'none',
+                   coin_eligible = FALSE, note = 'superseded'
+               WHERE user_id = %s AND id = ANY(%s) AND status = 'issued'""",
+            (user_id, extra),
+        )
+        db.commit()
+    payload = None
+    if keep is not None:
+        payload = dict(meta["payload"])
+        payload["attempt_id"] = keep["id"]
+        payload["resumed"] = True
+    return payload, last
+
+
+def _superseded_summary(result):
+    if not result:
+        return None
+    keys = ("attempt_id", "attempt_status", "streak_effect", "streak_type", "mode",
+            "streak", "coins", "coins_awarded", "streak_broken", "recognition_streak",
+            "writing_streak", "note")
+    return {k: result.get(k) for k in keys}
+
+
 @app.route("/api/question")
 def question():
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
+    stale = _stale_client_response()
+    if stale:
+        return stale
+    if _rate_limited(_rate_key("question"), 600, 600):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     grade = request.args.get("grade", "一年级上")
     mode = request.args.get("mode", "char_to_pinyin")
     lesson = request.args.get("lesson", "")  # e.g. "5" or "1,2,3,4" for unit
@@ -4255,6 +4427,16 @@ def question():
         lesson_nums = UNIT_MAP[grade].get(unit, [])
     elif lesson:
         lesson_nums = [int(x) for x in lesson.split(",") if x.strip().isdigit()]
+
+    user_id = session["user_id"]
+    db = get_db()
+    _prune_stale_attempts(db)
+    lesson_key = f"{unit}#" + ",".join(str(n) for n in lesson_nums)
+    reused, superseded = _reuse_or_supersede_game_attempts(db, user_id, grade, mode, lesson_key)
+    if reused is not None:
+        if superseded:
+            reused["superseded"] = _superseded_summary(superseded)
+        return jsonify(reused)
 
     # Optional "avoid" list (answers separated by "|") lets the client ask
     # for an unseen question in one request instead of up to 8.
@@ -4276,9 +4458,12 @@ def question():
                      else _generate_question(grade, mode)),
         )
 
-    db = get_db()
-    _issue_attempt(db, session["user_id"], result, source="game", grade=grade)
+    payload = {k: v for k, v in result.items() if k != "attempt_id"}
+    _issue_attempt(db, user_id, result, source="game", grade=grade,
+                   meta={"payload": payload, "lessons": lesson_key})
     db.commit()
+    if superseded:
+        result = dict(result, superseded=_superseded_summary(superseded))
     return jsonify(result)
 
 
@@ -4286,7 +4471,7 @@ def question():
 
 @app.route("/api/admin/login", methods=["POST"])
 def admin_login():
-    if _rate_limited(f"admin_login:{_client_ip()}", 5, 300):
+    if _failure_limited(f"admin_login:{_client_ip()}", 5, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     data = _json_body()
@@ -4297,6 +4482,8 @@ def admin_login():
     if _admin_password_rate_limited():
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     if not _verify_admin_password(_string_value(data.get("password", ""))):
+        _record_failure(f"admin_login:{_client_ip()}", 300)
+        _admin_password_failed()
         return jsonify({"error": "管理员密码错误"}), 401
     session["is_admin"] = True
     session["admin_at"] = _time_mod.time()
@@ -4371,7 +4558,8 @@ def admin_user_details(user_id):
         """SELECT id, username, coins, game_minutes,
                   recognition_streak, writing_streak,
                   recognition_coins_awarded, writing_coins_awarded,
-                  created_at
+                  created_at,
+                  COALESCE(parent_password_hash, '') <> '' AS has_parent_password
            FROM users WHERE id = %s""",
         (user_id,),
     ).fetchone()
@@ -4521,6 +4709,24 @@ def admin_adjust_user_streaks(user_id):
     ).fetchone()
     db.commit()
     return jsonify({"ok": True, "streaks": dict(row)})
+
+
+@app.route("/api/admin/user/<int:user_id>/parent_password/reset", methods=["POST"])
+def admin_reset_parent_password(user_id):
+    """Clear a forgotten parent password. The parent then sets a new one on
+    /parent with the child's username and login password (first-time setup)."""
+    if not _is_admin():
+        return jsonify({"error": "无管理员权限"}), 403
+    db = get_db()
+    row = db.execute(
+        "UPDATE users SET parent_password_hash = '' WHERE id = %s RETURNING id",
+        (user_id,),
+    ).fetchone()
+    if not row:
+        db.rollback()
+        return jsonify({"error": "用户不存在"}), 404
+    db.commit()
+    return jsonify({"ok": True})
 
 
 @app.route("/admin/user/<int:user_id>/wrong")
@@ -4897,7 +5103,8 @@ _EXPECTED_KEYS = (
 )
 
 
-def _issue_attempt(db, user_id, q, *, source, grade, assignment_id=None, question_index=None):
+def _issue_attempt(db, user_id, q, *, source, grade, assignment_id=None, question_index=None,
+                   meta=None):
     """Insert a question_attempts row for question payload q, set
     q['attempt_id'] and return the id. The caller commits."""
     if source not in ATTEMPT_SOURCES:
@@ -4907,12 +5114,13 @@ def _issue_attempt(db, user_id, q, *, source, grade, assignment_id=None, questio
     row = db.execute(
         """INSERT INTO question_attempts
                (user_id, source, assignment_id, question_index, grade, mode,
-                streak_type, item_key, expected)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                streak_type, item_key, expected, meta)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
            RETURNING id""",
         (
             user_id, source, assignment_id, question_index, grade or "", mode,
             _streak_type_for_mode(mode), _attempt_item_key(q), Jsonb(expected),
+            Jsonb(meta or {}),
         ),
     ).fetchone()
     q["attempt_id"] = row["id"]
@@ -5167,6 +5375,20 @@ def _settle_attempt(db, user_id, attempt_id, *, outcome, answer="", client_corre
     )
 
 
+JUDGE_MISMATCH_DAILY_LIMIT = 3
+
+
+def _judge_mismatches_today(db, user_id):
+    day_start, day_end = _local_day_bounds()
+    row = db.execute(
+        """SELECT COUNT(*) AS cnt FROM question_attempts
+           WHERE user_id = %s AND note LIKE %s
+             AND answered_at >= %s AND answered_at < %s""",
+        (user_id, "%judge_mismatch%", day_start, day_end),
+    ).fetchone()
+    return row["cnt"] if row else 0
+
+
 @app.route("/api/streak", methods=["POST"])
 def streak_update():
     """Report the answer to one server-issued question attempt.
@@ -5228,6 +5450,11 @@ def streak_update():
         if client_correct:
             if verdict is True:
                 outcome = "correct"
+            elif verdict is False and _judge_mismatches_today(db, user_id) >= JUDGE_MISMATCH_DAILY_LIMIT:
+                # A real parity difference is rare; a stream of them means
+                # forged "correct" reports, which then count as wrong.
+                outcome = "wrong"
+                note = "judge_mismatch_limit"
             else:
                 # Never penalise a client/server parity difference.
                 outcome = "neutral"
@@ -5669,6 +5896,11 @@ def homework_start(assignment_id):
     """Generate all questions for a homework assignment."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
+    stale = _stale_client_response()
+    if stale:
+        return stale
+    if not (0 < assignment_id < 2 ** 31):
+        return jsonify({"error": "作业不存在"}), 404
     db = get_db()
     assignment = db.execute(
         "SELECT * FROM daily_assignments WHERE id = %s AND user_id = %s",
@@ -5798,6 +6030,23 @@ def homework_start(assignment_id):
                 _issue_attempt(db, session["user_id"], q, source="homework", grade=grade,
                                assignment_id=assignment_id, question_index=idx)
                 q["attempt_status"] = "issued"
+        try:
+            has_saved = bool(json.loads(assignment.get("saved_progress") or "null"))
+        except (json.JSONDecodeError, TypeError):
+            has_saved = False
+        if not has_saved:
+            # Fresh start: open attempts for items that are no longer part of
+            # this lesson (content changed) can never be answered; close them
+            # without any streak effect so they cannot block the submit.
+            orphan_ids = [row["id"] for rows in reusable.values() for row in rows if row["status"] == "issued"]
+            if orphan_ids:
+                db.execute(
+                    """UPDATE question_attempts
+                       SET status = 'neutral', answered_at = now(), streak_effect = 'none',
+                           coin_eligible = FALSE, note = 'orphaned'
+                       WHERE user_id = %s AND id = ANY(%s) AND status = 'issued'""",
+                    (session["user_id"], orphan_ids),
+                )
         db.commit()
 
     # Check for saved progress
@@ -5863,6 +6112,8 @@ def homework_preview(assignment_id):
     Supports modes: char_to_pinyin, pinyin_to_char, listen_to_char."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
+    if _rate_limited(_rate_key("homework_preview"), 120, 600):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     db = get_db()
     assignment = db.execute(
         "SELECT * FROM daily_assignments WHERE id = %s AND user_id = %s",
@@ -6018,7 +6269,7 @@ def homework_submit():
     if not isinstance(data, dict):
         data = {}
     assignment_id = _int_or(data.get("assignment_id"), 0)
-    if assignment_id <= 0:
+    if not (0 < assignment_id < 2 ** 31):
         return jsonify({"error": "参数错误"}), 400
     total_questions = max(0, min(_int_or(data.get("total_questions"), 0), 500))
     correct_answers = max(0, min(_int_or(data.get("correct_answers"), 0), total_questions))
@@ -6035,6 +6286,54 @@ def homework_submit():
             correct_answers, time_spent, wrong_item_list,
         )
     return jsonify(body), status
+
+
+def _homework_attempt_correct(att):
+    """A homework attempt counts as correct when the server settled it
+    correct, or neutral on a client-correct answer the server could not
+    judge. A judge mismatch is not correct (server verdict wins)."""
+    if att["status"] == "correct":
+        return True
+    return (att["status"] == "neutral" and att["client_correct"] is True
+            and "judge_mismatch" not in (att["note"] or ""))
+
+
+def _client_wrong_item_key(item):
+    mode = _string_value(item.get("mode", ""))
+    char = _string_value(item.get("character", ""))
+    if mode == "dictation_handwrite":
+        return mode, _normalize_hanzi_answer(char) or char
+    return mode, f"{char}|{_string_value(item.get('pinyin', ''))}"
+
+
+def _homework_wrong_items(wrong_attempts, client_items):
+    """Wrong-item records for the attempts that were not answered correctly.
+    Client items are used only to add display details to a matching attempt."""
+    by_key = {}
+    for item in client_items:
+        by_key.setdefault(_client_wrong_item_key(item), []).append(item)
+    out = []
+    for att in wrong_attempts:
+        expected = att["expected"] or {}
+        mode = att["mode"] or ""
+        char, pinyin = _attempt_char_pinyin(dict(expected, mode=mode))
+        matches = by_key.get((mode, att["item_key"])) or []
+        client = matches.pop(0) if matches else {}
+        question = _string_value(client.get("question", ""))
+        if not question:
+            question = _string_value(expected.get("question", ""))
+            if expected.get("context_word"):
+                question = f"{question}（{_string_value(expected.get('context_word'))}）"
+        out.append({
+            "character": char,
+            "pinyin": pinyin,
+            "words": _string_value(client.get("words", "")) or (char if mode == "dictation_handwrite" else ""),
+            "mode": mode,
+            "question": question,
+            "correct_answer": _string_value(expected.get("answer", "")),
+            "user_answer": (att["user_answer"] or "") if att["status"] != "skipped" else (att["user_answer"] or "跳过"),
+        })
+    return out
 
 
 def _homework_submit_locked(db, user_id, assignment_id, total_questions, correct_answers,
@@ -6064,20 +6363,29 @@ def _homework_submit_locked(db, user_id, assignment_id, total_questions, correct
             "book_review_completed": False,
         }, 200
 
-    # Server-side sanity checks against the issued attempts.
-    stats = db.execute(
-        """SELECT COUNT(*) AS total,
-                  COUNT(*) FILTER (WHERE status <> 'issued') AS answered
+    # The result comes from the server-issued attempts, not from the client:
+    # every question must have been answered (an in-app exit counts as
+    # answered), the score is the count of correct attempts and the wrong
+    # list covers exactly the attempts that were not answered correctly.
+    attempts = db.execute(
+        """SELECT id, mode, item_key, status, expected, user_answer, client_correct, note
            FROM question_attempts
-           WHERE user_id = %s AND assignment_id = %s AND source = 'homework'""",
+           WHERE user_id = %s AND assignment_id = %s AND source = 'homework'
+             AND COALESCE(note, '') <> 'orphaned'
+           ORDER BY id""",
         (user_id, assignment_id),
-    ).fetchone()
-    if total_questions <= 0 or (stats["total"] > 0 and stats["answered"] == 0):
+    ).fetchall()
+    if not attempts:
         db.rollback()
         return {"error": "还没有作答，不能提交"}, 400
-    if stats["total"] > 0:
-        total_questions = min(total_questions, stats["total"])
-        correct_answers = min(correct_answers, total_questions)
+    open_count = sum(1 for a in attempts if a["status"] == "issued")
+    if open_count:
+        db.rollback()
+        return {"error": "还有题目没有作答，不能提交", "unanswered_count": open_count}, 400
+    total_questions = len(attempts)
+    wrong_attempts = [a for a in attempts if not _homework_attempt_correct(a)]
+    correct_answers = total_questions - len(wrong_attempts)
+    wrong_item_list = _homework_wrong_items(wrong_attempts, wrong_item_list)
     wrong_items = json.dumps(wrong_item_list, ensure_ascii=False)
 
     claimed = db.execute(
@@ -6254,6 +6562,9 @@ def _homework_submit_locked(db, user_id, assignment_id, total_questions, correct
         "all_done": _pending_count() == 0,
         "next_assignment": next_assignment,
         "book_review_completed": book_review_completed,
+        "total_questions": total_questions,
+        "correct_answers": correct_answers,
+        "wrong_items": wrong_item_list,
     }, 200
 
 
@@ -6265,9 +6576,9 @@ def homework_save_progress():
     data = request.get_json(force=True, silent=True)
     if not isinstance(data, dict):
         data = {}
-    assignment_id = data.get("assignment_id")
+    assignment_id = _int_or(data.get("assignment_id"), 0)
     progress = data.get("progress")  # JSON string with currentIndex, correctCount, wrongItems, questions, timeElapsed
-    if not assignment_id or progress is None:
+    if not (0 < assignment_id < 2 ** 31) or progress is None:
         return jsonify({"error": "参数错误"}), 400
     db = get_db()
     assignment = db.execute(
@@ -6505,7 +6816,7 @@ def admin_user_daily_log(user_id):
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()
-    days = int(request.args.get("days", 14))
+    days = max(1, min(_int_or(request.args.get("days"), 14), 366))
     start_date = (_today() - timedelta(days=days)).isoformat()
 
     # Homework records
@@ -6760,7 +7071,42 @@ def _tts_synthesize(text, elongate):
         raise
 
 
-def _tts_audio(text, elongate):
+_tts_known = {"texts": None}
+_TTS_PIECE_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]+")
+
+
+def _tts_known_text(text):
+    """True for text the app itself can ask to speak (characters, words and
+    example words of the built-in data). Only those are cached on disk, so
+    arbitrary user text cannot fill the disk cache."""
+    known = _tts_known["texts"]
+    if known is None:
+        found = set()
+
+        def walk(value, depth=0):
+            if depth > 8:
+                return
+            if isinstance(value, str):
+                for piece in _TTS_PIECE_RE.findall(value):
+                    if len(piece) <= TTS_MAX_CHARS:
+                        found.add(piece)
+            elif isinstance(value, dict):
+                for k, v in value.items():
+                    walk(k, depth + 1)
+                    walk(v, depth + 1)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                for v in value:
+                    walk(v, depth + 1)
+
+        walk(CHARACTERS)
+        walk(HOMEWORK_LESSONS)
+        walk(MULTI_PINYIN_EXAMPLES)
+        walk(HOMOPHONE_HINTS)
+        known = _tts_known["texts"] = frozenset(found)
+    return text in known
+
+
+def _tts_audio(text, elongate, persist=True):
     """Cached audio bytes for (text, elongate); raises on synthesis failure."""
     key = _tts_cache_key(text, elongate)
     with _tts_lock:
@@ -6789,7 +7135,8 @@ def _tts_audio(text, elongate):
             raise RuntimeError("empty audio")
         waiter["data"] = data
         _tts_mem_put(key, data)
-        _tts_disk_put(key, data)
+        if persist:
+            _tts_disk_put(key, data)
         return key, data
     except Exception as e:
         waiter["error"] = str(e) or e.__class__.__name__
@@ -6820,7 +7167,7 @@ def tts():
         if _rate_limited(_rate_key("tts_synth"), 60, 60):
             return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     try:
-        key, audio_data = _tts_audio(text, elongate)
+        key, audio_data = _tts_audio(text, elongate, persist=_tts_known_text(text))
     except Exception as e:
         app.logger.warning("tts failed for %r: %s", text, e)
         return jsonify({"error": "语音暂时无法播放，请稍后再试"}), 502
@@ -6852,6 +7199,7 @@ READ_ALOUD_ASR_MESSAGES = {
     "tone_final": "声调还不太对，这题不计连击",
     "wrong_retry": "再读一次",
     "wrong_final": "读错了",
+    "wrong_then_unclear": "读错了",
     "miss_final": "还没读准，这题不计连击",
     "unclear_retry": "没听清，请只读这一个字",
     "unclear_final": "没听清，这题不计连击",

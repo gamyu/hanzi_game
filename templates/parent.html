@@ -130,7 +130,7 @@
   </div>
   <div style="margin-top:12px;display:flex;align-items:center;gap:10px;flex-wrap:wrap">
     <button class="primary" onclick="doParentLogin()">登录</button>
-    <a href="#" id="forgotParentPwLink" style="font-size:12px;color:#5a67d8" onclick="event.preventDefault();focusParentSetup()">首次使用 / 忘记家长密码？</a>
+    <a href="#" id="forgotParentPwLink" style="font-size:12px;color:#5a67d8" onclick="event.preventDefault();focusParentSetup()">首次使用？设置家长密码</a>
   </div>
   <div id="loginMsg" class="msg" style="display:none"></div>
 </div>
@@ -139,7 +139,8 @@
 <div class="card" id="setParentPwCard">
   <h2>设置家长密码</h2>
   <div class="hint">
-    首次使用或忘记家长密码时，在这里输入孩子用户名和孩子账号登录密码，为家长设置一个单独密码。
+    首次使用时，在这里输入孩子用户名和孩子账号登录密码，为家长设置一个单独密码。
+    已设置过家长密码时，请登录后在“修改家长密码”里修改；忘记家长密码请联系管理员在后台重置，重置后再在这里重新设置。
   </div>
   <ul class="policy-list">
     <li>孩子用户名需要和孩子登录时使用的用户名一致，包含大小写。</li>

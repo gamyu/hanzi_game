@@ -101,6 +101,7 @@
           if (this._finish !== finish) return;
           this._sink = null;
           this._finish = null;
+          if (noiseFloor !== null) this._lastFloor = Math.min(noiseFloor, 0.01);
           if (!hadSpeech) { resolve(null); return; }
           const from = Math.max(0, speechStart - preRollFrames);
           const to = Math.min(frames.length, lastVoice + Math.ceil(300 / 20));
@@ -120,7 +121,12 @@
             const rms = Math.sqrt(s / fr.length);
             this.onLevel(Math.min(1, rms * 8));
             const idx = frames.length - 1;
-            if (idx < 10) { noiseFloor = noiseFloor === null ? rms : Math.min(noiseFloor * 0.7 + rms * 0.3, rms * 2); continue; }
+            // The first 200 ms calibrate the noise floor, but a child who is
+            // already talking must not be learned as "noise": loud frames are
+            // left out of calibration and the floor is capped.
+            if (idx < 10 && rms <= 0.02) { noiseFloor = noiseFloor === null ? rms : Math.min(noiseFloor * 0.7 + rms * 0.3, rms * 2); continue; }
+            if (noiseFloor === null) noiseFloor = this._lastFloor || 0.003;
+            noiseFloor = Math.min(noiseFloor, 0.01);
             const thr = Math.max(0.012, noiseFloor * 3.5);
             if (rms > thr) {
               voicedRun++;
