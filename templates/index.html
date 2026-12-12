@@ -1491,9 +1491,19 @@
   }
   #hwStrokeStatus .stroke-error { color: #e53e3e; font-weight: 600; }
   #hwStrokeStatus .stroke-ok { color: #38a169; font-weight: 600; }
+  /* Handwritten pinyin: recognised syllable + correction chips */
+  .py-cell-pick { display: flex; flex-wrap: wrap; gap: 4px; justify-content: center; margin-top: 4px; }
+  .py-cell-pick button {
+    min-width: 32px; padding: 3px 8px; border: 1px solid #cbd5e0; border-radius: 8px;
+    background: #fff; color: #2d3748; font-size: 15px; cursor: pointer;
+    font-family: "Times New Roman", "STSong", serif;
+  }
+  .py-cell-pick button.active { background: #667eea; border-color: #667eea; color: #fff; }
+  .hw-grid-unused { position: absolute; background: rgba(160, 174, 192, 0.18); pointer-events: none; }
 
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hanzi-writer@3.7/dist/hanzi-writer.min.js"></script>
+<script src="{{ url_for('static', filename='js/handwriting.js') }}"></script>
 </head>
 <body>
 
@@ -4411,7 +4421,7 @@ function renderQuestion(q) {
           <button type="button" id="gamePyModeHw" class="${savedPyMode === 'handwrite' ? 'active' : ''}" onclick="switchGamePinyinMode('handwrite')">手写</button>
           <button type="button" id="gamePyModeType" class="${savedPyMode === 'type' ? 'active' : ''}" onclick="switchGamePinyinMode('type')">打字</button>
         </div>
-        <div class="game-pinyin-cells-row" style="grid-template-columns: repeat(${qChars.length >= 3 ? Math.ceil(qChars.length / 2) : qChars.length}, minmax(0, 200px))">${cellsHTML}</div>
+        <div class="game-pinyin-cells-row" style="grid-template-columns: repeat(${qChars.length >= 3 ? Math.ceil(qChars.length / 2) : qChars.length}, minmax(0, 280px))">${cellsHTML}</div>
         <div id="gamePinyinRecognized" style="font-size:18px;font-weight:700;color:#5a67d8;min-height:24px;text-align:center;margin-top:8px"></div>
         <div class="canvas-controls">
           <button class="canvas-btn" onclick="clearGamePinyinCanvas()">清除</button>
@@ -4501,6 +4511,7 @@ function renderQuestion(q) {
         gridEl.appendChild(dashH);
       }
     }
+    markUnusedGridCells(gridEl, cols, rows, cellSize, charCount);
     initCanvas();
     state.currentQ = q;
     state.answering = true;
@@ -4667,25 +4678,10 @@ async function skipGameQuestion() {
 
 // --- Handwriting quality check ---
 function checkStrokeQuality(strokes, canvas) {
-  // Count total points across all strokes
-  let totalPoints = 0;
-  for (const s of strokes) totalPoints += s[0].length;
-  // Too few sampled points = random dots/taps, not a one-stroke character.
-  if (totalPoints < 8) return "书写痕迹太短，请写完整后再提交";
-  // Check if strokes cover too much area (scribble / black blob)
-  let allX = [], allY = [];
-  for (const s of strokes) { allX.push(...s[0]); allY.push(...s[1]); }
-  const minX = Math.min(...allX), maxX = Math.max(...allX);
-  const minY = Math.min(...allY), maxY = Math.max(...allY);
-  const bboxArea = (maxX - minX) * (maxY - minY);
-  const canvasArea = canvas.width * canvas.height;
-  // Estimate ink density: total points * lineWidth^2 vs bbox area
-  const inkArea = totalPoints * 25; // ~5px lineWidth squared
-  if (bboxArea > 0 && inkArea / bboxArea > 1.5) return "写得太密了，请清除后重新工整书写";
-  // Check average stroke has reasonable length (not just taps)
-  const avgPointsPerStroke = totalPoints / strokes.length;
-  if (strokes.length > 3 && avgPointsPerStroke < 3) return "笔画太潦草，请清除后写工整一些";
-  return null; // OK
+  // Ink density from path length x line width (HW-4): independent of how
+  // fast the child writes, unlike counting sampled points.
+  void canvas;
+  return HW.inkQualityMessage(strokes);
 }
 
 // --- Character data cache ---
@@ -4725,6 +4721,13 @@ function strokeCountErrorMessage(userCount, expected) {
   return null;
 }
 
+// A specific message from the last recognition (which cell failed, login
+// expired, too fast…) is kept instead of the generic one.
+function keepRecognitionMessage(text) {
+  const t = String(text || "");
+  return t && t !== "识别中..." && !t.startsWith("识别结果") ? t : "";
+}
+
 function handwritingNotRecognizedMessage(strokes, emptyMessage = "请先写字") {
   if (strokes && strokes.length > 0) {
     return "已经检测到书写，但暂时没有识别出汉字。请写工整一些后再点确认。";
@@ -4752,23 +4755,18 @@ function expectedHanziLength(answer, fallback = 1) {
 }
 
 function handwritingCandidatesFromData(data) {
-  try {
-    if (data[0] !== "SUCCESS") return [];
-    return (data[1][0][1] || [])
-      .map(s => normalizeHanziAnswer(s))
-      .filter(Boolean);
-  } catch(e) {
-    return [];
-  }
+  // Traditional/variant forms (鳥, 讓) fold to their simplified character.
+  return HW.rawCandidates(data)
+    .map(s => normalizeHanziAnswer(HW.toSimplified(s)))
+    .filter(Boolean);
 }
 
+// The pick never depends on the expected answer (HW-3): a confusable wrong
+// character at rank 1 (千 for 干) is not accepted, and the pre-submit 识别
+// preview shows what was written, not the answer.
 function pickHandwritingCandidate(data, expectedLength, expectedText = "") {
+  void expectedText;
   const candidates = handwritingCandidatesFromData(data);
-  const expected = normalizeHanziAnswer(expectedText);
-  if (expected) {
-    const exactIndex = candidates.findIndex(c => c === expected);
-    if (exactIndex >= 0 && exactIndex <= 1) return expected;
-  }
   if (expectedLength > 0) {
     const sameLength = candidates.find(c => hanziTextLength(c) === expectedLength);
     if (sameLength) return sameLength;
@@ -4887,7 +4885,8 @@ async function validateStrokeStructure(strokes, layout, answer, splitFn) {
     if (!expected || !user) continue;
     const msg = structureMismatchMessage(expected, user);
     if (msg) {
-      return chars.length > 1 ? `第${i + 1}个字(${chars[i]}): ${msg}` : msg;
+      // Never name the expected character before grading.
+      return chars.length > 1 ? `第${i + 1}个字: ${msg}` : msg;
     }
   }
   return null;
@@ -4958,7 +4957,7 @@ async function validateCellStrokeCounts(strokes, layout, answer) {
     const charData = await getHanziCharDataCached(chars[i]);
     if (!charData || !charData.medians) continue;
     const msg = handwritingCompletenessMessage(charData, userStrokes);
-    if (msg) return chars.length > 1 ? `第${i + 1}个字(${chars[i]}): ${msg}` : msg;
+    if (msg) return chars.length > 1 ? `第${i + 1}个字: ${msg}` : msg;
   }
   return null;
 }
@@ -5013,18 +5012,19 @@ function playStrokeAnimation(answer, containerEl) {
   const chars = answer.split("");
   const wrap = document.createElement("div");
   wrap.style.cssText = "display:flex;gap:4px;justify-content:center;flex-wrap:wrap;margin-top:8px";
-  chars.forEach((ch, i) => {
+  const boxes = chars.map(() => {
     const box = document.createElement("div");
-    box.id = `_strokeAnim${i}`;
     box.style.cssText = "width:80px;height:80px;border:1px solid #e2e8f0;border-radius:8px;background:#fafafa";
     wrap.appendChild(box);
+    return box;
   });
   containerEl.appendChild(wrap);
-  // Animate sequentially
+  // Animate sequentially (into these boxes, never a global id: FE-17)
   let idx = 0;
   function animNext() {
     if (idx >= chars.length) return;
-    const writer = HanziWriter.create(`_strokeAnim${idx}`, chars[idx], {
+    if (typeof HanziWriter === "undefined" || !wrap.isConnected) return;
+    const writer = HW.createWriter(boxes[idx], chars[idx], {
       width: 80, height: 80, padding: 4,
       strokeAnimationSpeed: 2,
       delayBetweenStrokes: 150,
@@ -5044,21 +5044,13 @@ function playStrokeAnimation(answer, containerEl) {
 
 // --- Canvas handwriting ---
 let canvasStrokes = [];
-let currentStroke = null;
-let isDrawing = false;
 let eraserMode = false;
 
+// Whole-stroke eraser on the stroke data (the canvas is redrawn from the
+// same data, so what is visible is exactly what gets recognised).
 function eraseStrokesAt(strokesArray, ex, ey, radius) {
   for (let i = strokesArray.length - 1; i >= 0; i--) {
-    const s = strokesArray[i];
-    for (let j = 0; j < s[0].length; j++) {
-      const dx = s[0][j] - ex;
-      const dy = s[1][j] - ey;
-      if (dx * dx + dy * dy <= radius * radius) {
-        strokesArray.splice(i, 1);
-        break;
-      }
-    }
+    if (HW.strokeHit(strokesArray[i], ex, ey, radius)) strokesArray.splice(i, 1);
   }
 }
 
@@ -5078,74 +5070,12 @@ function initCanvas() {
   eraserMode = false;
   const canvas = document.getElementById("writeCanvas");
   if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-
-  function getPos(e) {
-    const rect = canvas.getBoundingClientRect();
-    const t = e.touches ? e.touches[0] : e;
-    return [t.clientX - rect.left, t.clientY - rect.top];
-  }
-
-  function startStroke(e) {
-    e.preventDefault();
-    isDrawing = true;
-    const [x, y] = getPos(e);
-    ctx.beginPath();
-    if (eraserMode) {
-      ctx.globalCompositeOperation = "destination-out";
-      ctx.lineWidth = 20;
-    } else {
-      ctx.globalCompositeOperation = "source-over";
-      ctx.lineWidth = 5;
-    }
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.strokeStyle = "#2d3748";
-    currentStroke = eraserMode ? null : [[x], [y], [Date.now()]];
-    ctx.moveTo(x, y);
-  }
-
-  function moveStroke(e) {
-    if (!isDrawing) return;
-    e.preventDefault();
-    const [x, y] = getPos(e);
-    if (eraserMode) {
-      eraseStrokesAt(canvasStrokes, x, y, 10);
-    }
-    if (currentStroke) {
-      currentStroke[0].push(x);
-      currentStroke[1].push(y);
-      currentStroke[2].push(Date.now());
-    }
-    ctx.lineTo(x, y);
-    ctx.stroke();
-  }
-
-  function endStroke(e) {
-    if (!isDrawing) return;
-    e.preventDefault();
-    isDrawing = false;
-    ctx.globalCompositeOperation = "source-over";
-    if (eraserMode) {
-      const [x, y] = getPos(e);
-      eraseStrokesAt(canvasStrokes, x, y, 10);
-    }
-    const changed = eraserMode || (currentStroke && currentStroke[0].length > 0);
-    if (currentStroke && currentStroke[0].length > 0) {
-      canvasStrokes.push(currentStroke);
-    }
-    if (changed) clearMainHandwritingRecognition();
-    currentStroke = null;
-  }
-
-  canvas.addEventListener("mousedown", startStroke);
-  canvas.addEventListener("mousemove", moveStroke);
-  canvas.addEventListener("mouseup", endStroke);
-  canvas.addEventListener("mouseleave", endStroke);
-  canvas.addEventListener("touchstart", startStroke);
-  canvas.addEventListener("touchmove", moveStroke);
-  canvas.addEventListener("touchend", endStroke);
-  canvas.addEventListener("touchcancel", endStroke);
+  HW.attachInkPad(canvas, {
+    lineWidth: 5,
+    getStrokes: () => canvasStrokes,
+    isEraser: () => eraserMode,
+    onChange: () => clearMainHandwritingRecognition(),
+  });
 }
 
 function getResponsiveCellSize(cols, maxDesired) {
@@ -5165,52 +5095,74 @@ function clearMainHandwritingRecognition() {
   if (statusEl) statusEl.textContent = '';
 }
 
+// Shade the unused square of a 3-character (2x2) grid (HW-10).
+function markUnusedGridCells(gridEl, cols, rows, cellSize, charCount) {
+  if (!gridEl) return;
+  for (let idx = charCount; idx < cols * rows; idx++) {
+    const cell = document.createElement("div");
+    cell.className = "hw-grid-unused";
+    cell.style.left = ((idx % cols) * cellSize) + "px";
+    cell.style.top = (Math.floor(idx / cols) * cellSize) + "px";
+    cell.style.width = cellSize + "px";
+    cell.style.height = cellSize + "px";
+    gridEl.appendChild(cell);
+  }
+}
+
 function splitStrokesByCellsMain(strokes, layout) {
   const { cellSize, cols, rows, charCount } = layout;
   const cellStrokes = Array.from({ length: charCount }, () => []);
   for (const s of strokes) {
+    if (!s || !s[0] || !s[0].length) continue;
     const avgX = s[0].reduce((a, b) => a + b, 0) / s[0].length;
     const avgY = s[1].reduce((a, b) => a + b, 0) / s[1].length;
-    const col = Math.min(Math.floor(avgX / cellSize), cols - 1);
-    const row = Math.min(Math.floor(avgY / cellSize), rows - 1);
-    const cellIdx = row * cols + col;
-    if (cellIdx >= 0 && cellIdx < charCount) {
-      const offsetX = col * cellSize;
-      const offsetY = row * cellSize;
-      cellStrokes[cellIdx].push([
-        s[0].map(x => x - offsetX),
-        s[1].map(y => y - offsetY),
-        s[2],
-      ]);
+    let col = Math.max(0, Math.min(Math.floor(avgX / cellSize), cols - 1));
+    let row = Math.max(0, Math.min(Math.floor(avgY / cellSize), rows - 1));
+    if (row * cols + col >= charCount) {
+      // Ink in the unused square goes to the nearest real cell, never dropped.
+      let best = 0, bestD = Infinity;
+      for (let i = 0; i < charCount; i++) {
+        const cx = (i % cols + 0.5) * cellSize, cy = (Math.floor(i / cols) + 0.5) * cellSize;
+        const d = (cx - avgX) ** 2 + (cy - avgY) ** 2;
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      col = best % cols;
+      row = Math.floor(best / cols);
     }
+    const cellIdx = row * cols + col;
+    const offsetX = col * cellSize;
+    const offsetY = row * cellSize;
+    cellStrokes[cellIdx].push([
+      s[0].map(x => x - offsetX),
+      s[1].map(y => y - offsetY),
+      s[2],
+    ]);
   }
   return cellStrokes;
 }
 
 async function fetchHandwritingCandidate(strokes, width, height, expectedLength, expectedText = "") {
-  const res = await fetch("/api/handwriting", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ strokes, width, height }),
-  });
-  const data = await res.json();
+  const r = await HW.fetchInk(strokes, width, height);
+  if (r.error) return { text: "", mismatch: "", error: r.error };
   return {
-    text: pickHandwritingCandidate(data, expectedLength, expectedText),
-    mismatch: handwritingLengthMismatchMessage(data, expectedLength),
+    text: pickHandwritingCandidate(r.data, expectedLength, expectedText),
+    mismatch: handwritingLengthMismatchMessage(r.data, expectedLength),
+    error: "",
   };
 }
 
 async function recognizeHanziCanvasText(strokes, layout, answer, canvas) {
   const expectedTotal = expectedHanziLength(answer);
   if (layout && layout.charCount > 1) {
-    const expectedChars = Array.from(String(answer || ""));
     const cellStrokes = splitStrokesByCellsMain(strokes, layout);
     const results = await Promise.all(cellStrokes.map(async (cell, idx) => {
       if (idx >= expectedTotal) return { text: "", mismatch: "" };
       if (cell.length === 0) return { text: "?", mismatch: "" };
-      const r = await fetchHandwritingCandidate(cell, layout.cellSize, layout.cellSize, 1, expectedChars[idx] || "");
-      return { text: r.text || "?", mismatch: r.mismatch };
+      const r = await fetchHandwritingCandidate(cell, layout.cellSize, layout.cellSize, 1);
+      return { text: r.text || "?", mismatch: r.mismatch, error: r.error };
     }));
+    const failed = results.find(r => r.error);
+    if (failed) return { text: "", message: failed.error };
     const badIndex = results.findIndex(r => r.text === "?");
     if (badIndex >= 0) {
       return {
@@ -5230,7 +5182,9 @@ async function recognizeHanziCanvasText(strokes, layout, answer, canvas) {
     return { text: combined, message: "" };
   }
 
-  const r = await fetchHandwritingCandidate(strokes, canvas.width, canvas.height, expectedTotal, answer);
+  const size = HW.canvasSize(canvas);
+  const r = await fetchHandwritingCandidate(strokes, size.width, size.height, expectedTotal);
+  if (r.error) return { text: "", message: r.error };
   if (r.text) return { text: r.text, message: "" };
   return { text: "", message: r.mismatch || "未能识别，请清除后重写" };
 }
@@ -5243,53 +5197,41 @@ function clearCanvas() {
   const canvas = document.getElementById("writeCanvas");
   if (!canvas) return;
   canvas.style.cursor = "crosshair";
-  const ctx = canvas.getContext("2d");
-  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  HW.clearCanvas(canvas);
   const recEl = document.getElementById("hwRecognized"); if (recEl) recEl.textContent = '';
   const statusEl = document.getElementById("hwStatus"); if (statusEl) statusEl.textContent = '';
 }
 
-async function recognizeHandwriting() {
-  if (canvasStrokes.length === 0) return;
+// 识别 (and the auto-recognition inside 确认). Only shows what the
+// recogniser read; completeness/structure checks run at submit time so the
+// preview never hints whether the writing matches the answer. A result for
+// ink that changed while the request was in flight is discarded.
+function recognizeHandwriting() {
+  if (canvasStrokes.length === 0) return Promise.resolve();
   const canvas = document.getElementById("writeCanvas");
-  const recEl = document.getElementById("hwRecognized");
-  const statusEl = document.getElementById("hwStatus");
+  return HW.runRecognition([canvas], async (isStale) => {
+    const recEl = document.getElementById("hwRecognized");
+    const statusEl = document.getElementById("hwStatus");
 
-  const qualityMsg = checkStrokeQuality(canvasStrokes, canvas);
-  if (qualityMsg) { if (statusEl) statusEl.textContent = qualityMsg; return; }
+    const qualityMsg = checkStrokeQuality(canvasStrokes, canvas);
+    if (qualityMsg) { if (statusEl) statusEl.textContent = qualityMsg; return; }
 
-  if (recEl) recEl.textContent = "识别中...";
-  try {
-    const answer = state.currentQ ? state.currentQ.answer : "";
-    const recognized = await recognizeHanziCanvasText(canvasStrokes, mainCellLayout, answer, canvas);
-    if (!recognized.text) {
-      if (recEl) recEl.textContent = recognized.message;
-      hwRecognizedResult = '';
-      return;
-    }
-    if (state.currentQ && hanziAnswersMatch(recognized.text, state.currentQ.answer)) {
-      const completenessErr = await validateCellStrokeCounts(canvasStrokes, mainCellLayout, state.currentQ.answer);
-      if (completenessErr) {
-        if (recEl) recEl.textContent = completenessErr;
-        if (statusEl) statusEl.textContent = completenessErr;
+    if (recEl) recEl.textContent = "识别中...";
+    try {
+      const answer = state.currentQ ? state.currentQ.answer : "";
+      const recognized = await recognizeHanziCanvasText(canvasStrokes, mainCellLayout, answer, canvas);
+      if (isStale()) return;
+      if (!recognized.text) {
+        if (recEl) recEl.textContent = recognized.message;
         hwRecognizedResult = '';
         return;
       }
-      const structureErr = await validateStrokeStructure(canvasStrokes, mainCellLayout, state.currentQ.answer, splitStrokesByCellsMain);
-      if (structureErr) {
-        if (recEl) recEl.textContent = structureErr;
-        if (statusEl) statusEl.textContent = structureErr;
-        hwRecognizedResult = '';
-        return;
-      }
+      hwRecognizedResult = normalizeHanziAnswer(recognized.text);
+      if (recEl) recEl.textContent = `识别结果: ${hwRecognizedResult}`;
+    } catch(e) {
+      if (!isStale() && recEl) recEl.textContent = "识别失败，请重试";
     }
-    hwRecognizedResult = state.currentQ && hanziAnswersMatch(recognized.text, state.currentQ.answer)
-      ? state.currentQ.answer
-      : normalizeHanziAnswer(recognized.text);
-    if (recEl) recEl.textContent = `识别结果: ${hwRecognizedResult}`;
-  } catch(e) {
-    if (recEl) recEl.textContent = "识别失败，请重试";
-  }
+  });
 }
 
 // Per-question submit lock (FE-04): a question object is graded at most once,
@@ -5320,13 +5262,14 @@ async function submitHandwritingLocked(q) {
   }
   if (!hwRecognizedResult) {
     const recEl = document.getElementById("hwRecognized");
-    if (recEl) recEl.textContent = handwritingNotRecognizedMessage(canvasStrokes);
+    if (recEl && keepRecognitionMessage(recEl.textContent) === "") recEl.textContent = handwritingNotRecognizedMessage(canvasStrokes);
     return;
   }
 
-  // If recognition matched the answer, do not reject by raw stroke count.
-  // One-stroke characters and connected handwriting are valid.
-  if (state.currentQ && hanziAnswersMatch(hwRecognizedResult, state.currentQ.answer)) {
+  // Never reject by raw stroke count (one-stroke characters and connected
+  // handwriting are valid). The completeness gate runs whatever was
+  // recognised, so its message does not reveal whether the answer matched.
+  if (state.currentQ) {
     const statusEl = document.getElementById("hwStatus");
     const completenessErr = await validateCellStrokeCounts(canvasStrokes, mainCellLayout, state.currentQ.answer);
     if (completenessErr) {
@@ -5361,67 +5304,29 @@ async function submitHandwritingLocked(q) {
 // answer: string, strokes: array of stroke data, canvasW/H: canvas size
 // statusEl: element to show status, onRetry: callback to clear and retry
 async function checkCanvasStrokeOrderGeneric(answer, strokes, canvasW, canvasH, statusEl, msgEl, onRetry) {
-  const chars = answer.split("");
+  const chars = Array.from(String(answer || ""));
   if (chars.length === 0 || strokes.length === 0) return true;
 
+  // Split with the layout the grid was actually drawn with (canvas CSS
+  // size), not a size recomputed from the current window.
+  void canvasH;
   const cols = chars.length >= 3 ? 2 : chars.length;
-  const cellSize = getResponsiveCellSize(cols);
   const rows = Math.ceil(chars.length / cols);
+  const cellSize = canvasW / cols;
+  const cellStrokes = chars.length > 1
+    ? splitStrokesByCellsMain(strokes, { cellSize, cols, rows, charCount: chars.length })
+    : [strokes];
 
-  // Assign each stroke to a cell based on its centroid position
-  const cellStrokes = Array.from({ length: chars.length }, () => []);
-  for (const s of strokes) {
-    let sx = 0, sy = 0;
-    for (let i = 0; i < s[0].length; i++) { sx += s[0][i]; sy += s[1][i]; }
-    const cx = sx / s[0].length;
-    const cy = sy / s[0].length;
-    const col = Math.min(Math.floor(cx / cellSize), cols - 1);
-    const row = Math.min(Math.floor(cy / cellSize), rows - 1);
-    const cellIdx = row * cols + col;
-    if (cellIdx >= 0 && cellIdx < chars.length) {
-      const offX = col * cellSize;
-      const offY = row * cellSize;
-      cellStrokes[cellIdx].push([s[0].map(x => x - offX), s[1].map(y => y - offY)]);
-    }
-  }
-
-  // Load stroke data for each character and check order
+  // Each user stroke is matched to the reference by start/end points; the
+  // order is only called wrong when the written order clearly cannot be
+  // explained by the reference order (crossing strokes such as 十/干 no
+  // longer flip on a few pixels of offset).
   const wrongChars = [];
   for (let i = 0; i < chars.length; i++) {
     if (cellStrokes[i].length === 0) continue;
-    try {
-      const charData = await HanziWriter.loadCharacterData(chars[i]);
-      const medians = charData.strokes.map((s, si) => charData.medians[si]);
-      const scale = 1024 / cellSize;
-      const userCentroids = cellStrokes[i].map(s => {
-        let ux = 0, uy = 0;
-        for (let j = 0; j < s[0].length; j++) { ux += s[0][j] * scale; uy += (1024 - s[1][j] * scale); }
-        return [ux / s[0].length, uy / s[0].length];
-      });
-      const refCentroids = medians.map(m => {
-        let rx = 0, ry = 0;
-        for (const [px, py] of m) { rx += px; ry += py; }
-        return [rx / m.length, ry / m.length];
-      });
-      // For each user stroke, find the closest reference stroke (allow duplicates).
-      // Only check that the matched reference indices are non-decreasing.
-      // This tolerates messy handwriting — we only care about ORDER, not accuracy.
-      const matched = [];
-      for (const uc of userCentroids) {
-        let bestDist = Infinity, bestRef = -1;
-        for (let ri = 0; ri < refCentroids.length; ri++) {
-          const dx = uc[0] - refCentroids[ri][0];
-          const dy = uc[1] - refCentroids[ri][1];
-          const dist = dx * dx + dy * dy;
-          if (dist < bestDist) { bestDist = dist; bestRef = ri; }
-        }
-        if (bestRef >= 0) matched.push(bestRef);
-      }
-      // Check non-decreasing order (allow equal for split strokes)
-      for (let j = 1; j < matched.length; j++) {
-        if (matched[j] < matched[j - 1]) { wrongChars.push(i); break; }
-      }
-    } catch(e) { /* skip if data unavailable */ }
+    const charData = await getHanziCharDataCached(chars[i]);
+    if (!charData || !charData.medians) continue;
+    if (!HW.strokeOrderVerdict(cellStrokes[i], charData.medians).ok) wrongChars.push(i);
   }
 
   if (wrongChars.length > 0) {
@@ -5431,18 +5336,18 @@ async function checkCanvasStrokeOrderGeneric(answer, strokes, canvasW, canvasH, 
     const container = msgEl ? msgEl.parentNode : (statusEl ? statusEl.parentNode : document.getElementById("hintArea"));
     const wrap = document.createElement("div");
     wrap.style.cssText = "display:flex;gap:4px;justify-content:center;flex-wrap:wrap;margin-top:8px";
-    chars.forEach((ch, i) => {
+    const boxes = chars.map((ch, i) => {
       const box = document.createElement("div");
-      box.id = `_soAnim${i}`;
       const isWrong = wrongChars.includes(i);
       box.style.cssText = `width:80px;height:80px;border:2px solid ${isWrong ? '#e53e3e' : '#e2e8f0'};border-radius:8px;background:${isWrong ? '#fff5f5' : '#fafafa'}`;
       wrap.appendChild(box);
+      return box;
     });
     if (container) container.appendChild(wrap);
 
     let idx = 0;
     function animNext() {
-      if (idx >= chars.length) {
+      if (idx >= chars.length || typeof HanziWriter === "undefined") {
         const retryBtn = document.createElement("button");
         retryBtn.textContent = "重新写";
         retryBtn.className = "ok-btn";
@@ -5456,7 +5361,7 @@ async function checkCanvasStrokeOrderGeneric(answer, strokes, canvasW, canvasH, 
         setTimeout(() => retryBtn.focus(), 0);
         return;
       }
-      const writer = HanziWriter.create(`_soAnim${idx}`, chars[idx], {
+      const writer = HW.createWriter(boxes[idx], chars[idx], {
         width: 80, height: 80, padding: 4,
         strokeAnimationSpeed: 2, delayBetweenStrokes: 150,
         showCharacter: false, showOutline: true,
@@ -5477,7 +5382,8 @@ async function checkCanvasStrokeOrder(answer, strokes) {
   if (!canvas) return true;
   const statusEl = document.getElementById("hwStatus");
   const msgEl = document.getElementById("hwRecognized");
-  return checkCanvasStrokeOrderGeneric(answer, strokes, canvas.width, canvas.height, statusEl, msgEl, function() {
+  const size = HW.canvasSize(canvas);
+  return checkCanvasStrokeOrderGeneric(answer, strokes, size.width, size.height, statusEl, msgEl, function() {
     clearCanvas();
   });
 }
@@ -5656,58 +5562,16 @@ function pinyinTokenHasTone(token) {
   return /[āáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ]/.test(clean) || /[0-4]$/.test(clean);
 }
 
-function detectFirstToneStroke(strokes, width, height) {
-  const allX = [];
-  const allY = [];
-  for (const s of strokes || []) {
-    if (!s || !s[0] || !s[1]) continue;
-    allX.push(...s[0]);
-    allY.push(...s[1]);
-  }
-  if (allX.length < 8) return false;
-  const minY = Math.min(...allY);
-  const maxY = Math.max(...allY);
-  const fullHeight = Math.max(1, maxY - minY);
-
-  for (const s of strokes || []) {
-    if (!s || !s[0] || s[0].length < 2) continue;
-    const xs = s[0];
-    const ys = s[1];
-    const sxMin = Math.min(...xs);
-    const sxMax = Math.max(...xs);
-    const syMin = Math.min(...ys);
-    const syMax = Math.max(...ys);
-    const sw = sxMax - sxMin;
-    const sh = syMax - syMin;
-    const dx = xs[xs.length - 1] - xs[0];
-    const dy = ys[ys.length - 1] - ys[0];
-    if (sw < Math.max(14, width * 0.09)) continue;
-    if (sh > Math.max(8, height * 0.075)) continue;
-    if (Math.abs(dy) > Math.max(4, Math.abs(dx) * 0.35)) continue;
-    const centerY = (syMin + syMax) / 2;
-    if (centerY > minY + fullHeight * 0.32) continue;
-    if (maxY - syMax < Math.max(24, height * 0.18)) continue;
-    return true;
-  }
-  return false;
-}
-
-function applyDetectedPinyinTone(token, strokes, width, height) {
-  const clean = cleanPinyinToken(token).replace(/\s+/g, '');
-  if (!clean) return '';
-  if (pinyinTokenHasTone(clean)) return parseNumberTonePinyin(clean);
-  const base = stripPinyinTone(clean.replace(/[0-4]$/, ''));
-  if (!PINYIN_VALID_BASES.has(base)) return parseNumberTonePinyin(clean);
-  return detectFirstToneStroke(strokes, width, height) ? gameApplyTone(base, 1) : parseNumberTonePinyin(clean);
-}
-
-function sanitizePinyinCandidates(candidates, strokes = null, width = 0, height = 0) {
+// Recognizer strings -> valid syllables (NFC, number tones parsed), order
+// kept, duplicates dropped. Tone marks the child drew are separated from
+// the letters geometrically before recognition (see recognizePinyinPad).
+function sanitizePinyinCandidates(candidates) {
   const seen = new Set();
   const cleaned = [];
   for (const cand of candidates || []) {
     const token = cleanPinyinToken(cand).replace(/\s+/g, '');
     if (!isValidPinyinSyllable(token)) continue;
-    const normalized = applyDetectedPinyinTone(token, strokes, width, height);
+    const normalized = parseNumberTonePinyin(token);
     if (!seen.has(normalized)) {
       seen.add(normalized);
       cleaned.push(normalized);
@@ -5716,74 +5580,219 @@ function sanitizePinyinCandidates(candidates, strokes = null, width = 0, height 
   return cleaned;
 }
 
+// One handwritten pinyin cell -> { base, tone, bases }.
+// lettersRaw: recognizer strings for the ink without the tone mark (null
+// when no tone mark was found); fullRaw: for all the ink; sep: result of
+// HW.separatePinyinTone. Bases come from the letters-only reading first
+// (a tone mark read as an extra "i" can no longer turn mā into mai), then
+// from the full reading. The tone is the drawn mark's shape; with no
+// separate mark, the full reading's own tone. Never uses the expected
+// answer, so the choice is the same for right and wrong answers.
+function pinyinCellPick(lettersRaw, fullRaw, sep) {
+  const bases = [];
+  const addBases = list => {
+    for (const c of sanitizePinyinCandidates(list)) {
+      const b = stripPinyinTone(c);
+      if (!bases.includes(b)) bases.push(b);
+    }
+  };
+  if (lettersRaw) addBases(lettersRaw);
+  const fromLetters = bases.length > 0;
+  addBases(fullRaw);
+  if (!bases.length) return null;
+  const base = bases[0];
+  let tone;
+  if (sep && sep.hasTone && fromLetters) {
+    tone = sep.tone;
+  } else {
+    const full = sanitizePinyinCandidates(fullRaw).find(c => stripPinyinTone(c) === base);
+    tone = full ? pinyinToneNumber(full) : 0;
+  }
+  return { base, tone, bases: bases.slice(0, 5) };
+}
+
+function pinyinPickText(pick) {
+  return pick ? gameApplyTone(pick.base, pick.tone) : '';
+}
+
+// Handwritten pinyin cells: one config per view (free play / homework).
+const GAME_PINYIN_PAD = {
+  prefix: "gamePy",
+  recognizedId: "gamePinyinRecognized",
+  count: () => gamePinyinCharCount,
+  strokes: () => gamePinyinCellStrokes,
+  cellRecognized: () => gamePinyinCellRecognized,
+  cellPicks: () => gamePinyinCellCandidates,
+  setRecognized: v => { gamePinyinState.recognized = v; },
+};
+const HW_PINYIN_PAD = {
+  prefix: "hwPy",
+  recognizedId: "pinyinRecognized",
+  count: () => hwPinyinCharCount,
+  strokes: () => hwPinyinCellStrokes,
+  cellRecognized: () => hwPinyinCellRecognized,
+  cellPicks: () => hwPinyinCellCandidates,
+  setRecognized: v => { pinyinState.recognized = v; },
+};
+
+function pinyinPadCanvases(cfg) {
+  return Array.from({ length: cfg.count() }, (_, i) => document.getElementById(`${cfg.prefix}Canvas${i}`));
+}
+
+function initPinyinPadCanvases(cfg) {
+  pinyinEraserMode = false;
+  const eBtn = document.getElementById(`${cfg.prefix}EraserBtn`);
+  if (eBtn) { eBtn.classList.remove("active"); eBtn.textContent = "橡皮擦"; }
+  pinyinPadCanvases(cfg).forEach((canvas, idx) => {
+    if (!canvas) return;
+    canvas.style.cursor = "crosshair";
+    // Idempotent: re-tapping 手写 never stacks listeners (FE-07); the
+    // stored ink is redrawn (and rescaled when the box changes size).
+    HW.attachInkPad(canvas, {
+      lineWidth: 4,
+      autoResize: true,
+      scaleOnResize: true,
+      getStrokes: () => cfg.strokes()[idx],
+      isEraser: () => pinyinEraserMode,
+      onChange: () => clearPinyinPadCell(cfg, idx),
+    });
+  });
+}
+
+function clearPinyinPadCell(cfg, idx) {
+  cfg.setRecognized('');
+  cfg.cellRecognized()[idx] = '';
+  cfg.cellPicks()[idx] = null;
+  const resEl = document.getElementById(`${cfg.prefix}Result${idx}`);
+  const recEl = document.getElementById(cfg.recognizedId);
+  if (resEl) resEl.textContent = '';
+  if (recEl) recEl.textContent = '';
+}
+
+function updatePinyinPadAnswer(cfg) {
+  const recEl = document.getElementById(cfg.recognizedId);
+  const count = cfg.count();
+  const strokes = cfg.strokes();
+  const parts = cfg.cellRecognized().slice(0, count);
+  const missing = parts.findIndex((p, i) => !p && strokes[i] && strokes[i].length > 0);
+  const empty = parts.findIndex((p, i) => !p && !(strokes[i] && strokes[i].length > 0));
+  const combined = missing < 0 && empty < 0 ? parts.join(' ') : '';
+  cfg.setRecognized(combined);
+  if (!recEl) return;
+  if (combined) recEl.textContent = `识别结果: ${combined}`;
+  else if (missing >= 0) recEl.textContent = count > 1
+    ? `第${missing + 1}个拼音未识别出来，请重写或改用打字`
+    : "未识别出合法拼音，请重写或改用打字";
+  else recEl.textContent = `第${empty + 1}个拼音还没有写`;
+}
+
+// Recognised syllable plus correction chips: other letter readings (in the
+// recognizer's order) and the five tones, preselected from the drawing.
+function renderPinyinPadCell(cfg, idx) {
+  const el = document.getElementById(`${cfg.prefix}Result${idx}`);
+  if (!el) return;
+  const pick = cfg.cellPicks()[idx];
+  el.textContent = '';
+  if (!pick || !pick.base) {
+    el.textContent = (cfg.strokes()[idx] || []).length > 0 ? '?' : '';
+    return;
+  }
+  const main = document.createElement("div");
+  main.textContent = pinyinPickText(pick);
+  el.appendChild(main);
+  const choose = (field, value) => {
+    pick[field] = value;
+    cfg.cellRecognized()[idx] = pinyinPickText(pick);
+    renderPinyinPadCell(cfg, idx);
+    updatePinyinPadAnswer(cfg);
+  };
+  const addRow = items => {
+    const row = document.createElement("div");
+    row.className = "py-cell-pick";
+    for (const it of items) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = it.label;
+      if (it.active) b.className = "active";
+      b.addEventListener("click", e => { e.preventDefault(); choose(it.field, it.value); });
+      row.appendChild(b);
+    }
+    el.appendChild(row);
+  };
+  if (pick.bases.length > 1) {
+    addRow(pick.bases.map(b => ({ label: gameApplyTone(b, pick.tone), field: "base", value: b, active: b === pick.base })));
+  }
+  addRow([[1, "ˉ"], [2, "ˊ"], [3, "ˇ"], [4, "ˋ"], [0, "轻"]].map(([t, label]) => ({ label, field: "tone", value: t, active: t === pick.tone })));
+}
+
+// 识别 for handwritten pinyin. Per cell: split off the tone mark, recognise
+// the letters alone and the full ink, pick a valid syllable. Results for
+// ink that changed meanwhile are discarded. Resolves true when fresh.
+function recognizePinyinPad(cfg) {
+  const strokesList = cfg.strokes().slice(0, cfg.count());
+  if (!strokesList.some(s => s && s.length > 0)) return Promise.resolve(false);
+  const canvases = pinyinPadCanvases(cfg);
+  return HW.runRecognition(canvases, async (isStale) => {
+    const recEl = document.getElementById(cfg.recognizedId);
+    if (recEl) recEl.textContent = "识别中...";
+    let error = "";
+    let picks;
+    try {
+      picks = await Promise.all(strokesList.map(async (strokes, i) => {
+        if (!strokes || strokes.length === 0) return null;
+        const size = canvases[i] ? HW.canvasSize(canvases[i]) : { width: 200, height: 180 };
+        const w = size.width || 200, h = size.height || 180;
+        const sep = HW.separatePinyinTone(strokes, w, h);
+        const splitOff = sep.hasTone && sep.letters.length > 0;
+        const [full, letters] = await Promise.all([
+          HW.fetchInk(strokes, w, h),
+          splitOff ? HW.fetchInk(sep.letters, w, h) : Promise.resolve(null),
+        ]);
+        if (full.error) { error = error || full.error; return null; }
+        const lettersRaw = letters && !letters.error ? HW.rawCandidates(letters.data) : null;
+        return pinyinCellPick(lettersRaw, HW.rawCandidates(full.data), sep);
+      }));
+    } catch (e) {
+      if (!isStale() && recEl) recEl.textContent = "识别失败，请重试";
+      return false;
+    }
+    if (isStale()) return false;
+    if (error) {
+      if (recEl) recEl.textContent = error;
+      return false;
+    }
+    for (let i = 0; i < strokesList.length; i++) {
+      cfg.cellPicks()[i] = picks[i];
+      cfg.cellRecognized()[i] = pinyinPickText(picks[i]);
+      renderPinyinPadCell(cfg, i);
+    }
+    updatePinyinPadAnswer(cfg);
+    return true;
+  });
+}
+
+function clearPinyinPadCanvases(cfg) {
+  pinyinPadCanvases(cfg).forEach((canvas, i) => {
+    cfg.strokes()[i] = [];
+    cfg.cellRecognized()[i] = '';
+    cfg.cellPicks()[i] = null;
+    if (canvas) HW.clearCanvas(canvas);
+  });
+}
+
 let pinyinEraserMode = false;
 function togglePinyinEraser() {
   pinyinEraserMode = !pinyinEraserMode;
-  const btn = document.getElementById("gamePyEraserBtn") || document.getElementById("hwPyEraserBtn");
+  const btns = ["gamePyEraserBtn", "hwPyEraserBtn"].map(id => document.getElementById(id)).filter(Boolean);
+  const btn = btns.find(b => b.offsetParent !== null) || btns[0];
   if (btn) { btn.classList.toggle("active", pinyinEraserMode); btn.textContent = pinyinEraserMode ? "画笔" : "橡皮擦"; }
-  for (let i = 0; i < gamePinyinCharCount; i++) {
-    const c = document.getElementById(`gamePyCanvas${i}`);
-    if (c) c.style.cursor = pinyinEraserMode ? "cell" : "crosshair";
+  for (const cfg of [GAME_PINYIN_PAD, HW_PINYIN_PAD]) {
+    pinyinPadCanvases(cfg).forEach(c => { if (c) c.style.cursor = pinyinEraserMode ? "cell" : "crosshair"; });
   }
 }
 
 function initGamePinyinCanvases() {
-  gamePinyinDrawingState = [];
-  pinyinEraserMode = false;
-  const eBtn = document.getElementById("gamePyEraserBtn");
-  if (eBtn) { eBtn.classList.remove("active"); eBtn.textContent = "橡皮擦"; }
-  for (let i = 0; i < gamePinyinCharCount; i++) {
-    const box = document.getElementById(`gamePyBox${i}`);
-    const canvas = document.getElementById(`gamePyCanvas${i}`);
-    if (!canvas || !box) continue;
-    canvas.width = box.clientWidth;
-    canvas.height = box.clientHeight;
-    const ctx = canvas.getContext("2d");
-    ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#2d3748";
-    const ds = { isDrawing: false, currentStroke: null };
-    gamePinyinDrawingState.push(ds);
-    function getPos(e) {
-      const rect = canvas.getBoundingClientRect();
-      const t = e.touches ? e.touches[0] : e;
-      return [t.clientX - rect.left, t.clientY - rect.top];
-    }
-    const idx = i;
-    function startStroke(e) {
-      e.preventDefault(); ds.isDrawing = true; const [x,y] = getPos(e);
-      ctx.beginPath();
-      if (pinyinEraserMode) { ctx.globalCompositeOperation = "destination-out"; ctx.lineWidth = 20; }
-      else { ctx.globalCompositeOperation = "source-over"; ctx.lineWidth = 4; }
-      ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#2d3748";
-      ds.currentStroke = pinyinEraserMode ? null : [[x],[y],[Date.now()]];
-      ctx.moveTo(x,y);
-    }
-    function moveStroke(e) {
-      if (!ds.isDrawing) return; e.preventDefault(); const [x,y] = getPos(e);
-      if (pinyinEraserMode) eraseStrokesAt(gamePinyinCellStrokes[idx], x, y, 10);
-      if (ds.currentStroke) { ds.currentStroke[0].push(x); ds.currentStroke[1].push(y); ds.currentStroke[2].push(Date.now()); }
-      ctx.lineTo(x,y); ctx.stroke();
-    }
-    function endStroke(e) {
-      if (!ds.isDrawing) return; e.preventDefault(); ds.isDrawing = false;
-      ctx.globalCompositeOperation = "source-over";
-      if (pinyinEraserMode) { const [x,y] = getPos(e); eraseStrokesAt(gamePinyinCellStrokes[idx], x, y, 10); }
-      const changed = pinyinEraserMode || (ds.currentStroke && ds.currentStroke[0].length > 0);
-      if (ds.currentStroke && ds.currentStroke[0].length > 0) gamePinyinCellStrokes[idx].push(ds.currentStroke);
-      if (changed) {
-        gamePinyinState.recognized = '';
-        gamePinyinCellRecognized[idx] = '';
-        gamePinyinCellCandidates[idx] = [];
-        const resEl = document.getElementById(`gamePyResult${idx}`);
-        const recEl = document.getElementById("gamePinyinRecognized");
-        if (resEl) resEl.textContent = '';
-        if (recEl) recEl.textContent = '';
-      }
-      ds.currentStroke = null;
-    }
-    canvas.addEventListener("mousedown", startStroke); canvas.addEventListener("mousemove", moveStroke);
-    canvas.addEventListener("mouseup", endStroke); canvas.addEventListener("mouseleave", endStroke);
-    canvas.addEventListener("touchstart", startStroke); canvas.addEventListener("touchmove", moveStroke); canvas.addEventListener("touchend", endStroke); canvas.addEventListener("touchcancel", endStroke);
-  }
+  initPinyinPadCanvases(GAME_PINYIN_PAD);
 }
 
 function switchGamePinyinMode(mode) {
@@ -5856,12 +5865,10 @@ function clearGamePinyinCanvas() {
   gamePinyinState.recognized = '';
   const recEl = document.getElementById("gamePinyinRecognized"); if (recEl) recEl.textContent = '';
   const mode = localStorage.getItem("pinyin_input_mode") || "handwrite";
+  if (mode === 'handwrite') clearPinyinPadCanvases(GAME_PINYIN_PAD);
   for (let i = 0; i < gamePinyinCharCount; i++) {
     if (mode === 'handwrite') {
-      gamePinyinCellStrokes[i] = [];
-      gamePinyinCellRecognized[i] = '';
-      const canvas = document.getElementById(`gamePyCanvas${i}`);
-      if (canvas) canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      // cleared above (strokes, picks, canvas)
     } else {
       const input = document.getElementById(`gamePyInput${i}`);
       if (input) input.value = '';
@@ -5875,45 +5882,8 @@ function clearGamePinyinCanvas() {
   }
 }
 
-async function recognizeGamePinyin() {
-  const recEl = document.getElementById("gamePinyinRecognized");
-  let anyStrokes = false;
-  for (let i = 0; i < gamePinyinCharCount; i++) {
-    if (gamePinyinCellStrokes[i].length > 0) { anyStrokes = true; break; }
-  }
-  if (!anyStrokes) return;
-  if (recEl) recEl.textContent = "识别中...";
-  try {
-    const results = await Promise.all(gamePinyinCellStrokes.map(async (strokes, i) => {
-      if (strokes.length === 0) return { top: '', candidates: [] };
-      const box = document.getElementById(`gamePyBox${i}`);
-      const w = box ? box.clientWidth : 200;
-      const h = box ? box.clientHeight : 180;
-      const res = await fetch("/api/handwriting", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ strokes, width: w, height: h }),
-      });
-      const data = await res.json();
-      try {
-        if (data[0] === "SUCCESS") {
-          const cands = sanitizePinyinCandidates((data[1][0][1] || []).filter(Boolean), strokes, w, h);
-          return { top: cands[0] || '', candidates: cands };
-        }
-      } catch(e) {}
-      return { top: '', candidates: [] };
-    }));
-    for (let i = 0; i < gamePinyinCharCount; i++) {
-      gamePinyinCellRecognized[i] = results[i].top || '';
-      gamePinyinCellCandidates[i] = results[i].candidates || [];
-      const resEl = document.getElementById(`gamePyResult${i}`);
-      if (resEl) resEl.textContent = results[i].top || (gamePinyinCellStrokes[i].length > 0 ? '?' : '');
-    }
-    const combined = results.map(r => r.top).join(' ').trim();
-    gamePinyinState.recognized = combined;
-    if (recEl) recEl.textContent = combined ? `识别结果: ${combined}` : "未识别出合法拼音，请重写或改用打字";
-  } catch(e) {
-    if (recEl) recEl.textContent = "识别失败，请重试";
-  }
+function recognizeGamePinyin() {
+  return recognizePinyinPad(GAME_PINYIN_PAD);
 }
 
 function getGamePinyinAnswer() {
@@ -6023,7 +5993,8 @@ async function submitGamePinyinLocked(q) {
   const userAnswer = getGamePinyinAnswer();
   if (!userAnswer) {
     const el = document.getElementById("gamePinyinRecognized");
-    if (el) el.textContent = mode === 'type' ? "请输入所有拼音" : "未识别出合法拼音，请把拼音写工整，或改用打字";
+    // Keep the recognizer's own message (which cell failed, login expired…).
+    if (el && (mode === 'type' || !el.textContent || el.textContent === "识别中...")) el.textContent = mode === 'type' ? "请输入所有拼音" : "未识别出合法拼音，请把拼音写工整，或改用打字";
     return;
   }
   const invalidPinyin = findInvalidPinyinSyllable(userAnswer);
@@ -7481,7 +7452,7 @@ function showHwQuizQuestion() {
           <button type="button" id="hwPyModeHw" class="${savedPyMode === 'handwrite' ? 'active' : ''}" onclick="switchHwPinyinMode('handwrite')">手写</button>
           <button type="button" id="hwPyModeType" class="${savedPyMode === 'type' ? 'active' : ''}" onclick="switchHwPinyinMode('type')">打字</button>
         </div>
-        <div class="game-pinyin-cells-row" style="grid-template-columns: repeat(${qChars.length >= 3 ? Math.ceil(qChars.length / 2) : qChars.length}, minmax(0, 200px))">${cellsHTML}</div>
+        <div class="game-pinyin-cells-row" style="grid-template-columns: repeat(${qChars.length >= 3 ? Math.ceil(qChars.length / 2) : qChars.length}, minmax(0, 280px))">${cellsHTML}</div>
         <div id="pinyinRecognized" style="font-size:18px;font-weight:700;color:#5a67d8;min-height:24px;text-align:center;margin-top:8px"></div>
         <div class="canvas-controls">
           <button class="canvas-btn" onclick="clearPinyinCanvas()">清除</button>
@@ -7614,6 +7585,7 @@ function showHwQuizQuestion() {
         gridEl.appendChild(dashH);
       }
     }
+    markUnusedGridCells(gridEl, cols, rows, cellSize, charCount);
     initHwQuizCanvas();
   }
 
@@ -7631,62 +7603,7 @@ let hwPinyinBaseInputs = [];
 let hwPinyinDrawingState = [];
 
 function initHwPinyinCanvases() {
-  hwPinyinDrawingState = [];
-  pinyinEraserMode = false;
-  const eBtn = document.getElementById("hwPyEraserBtn");
-  if (eBtn) { eBtn.classList.remove("active"); eBtn.textContent = "橡皮擦"; }
-  for (let i = 0; i < hwPinyinCharCount; i++) {
-    const box = document.getElementById(`hwPyBox${i}`);
-    const canvas = document.getElementById(`hwPyCanvas${i}`);
-    if (!canvas || !box) continue;
-    canvas.width = box.clientWidth;
-    canvas.height = box.clientHeight;
-    const ctx = canvas.getContext("2d");
-    ctx.lineWidth = 4; ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#2d3748";
-    const ds = { isDrawing: false, currentStroke: null };
-    hwPinyinDrawingState.push(ds);
-    function getPos(e) {
-      const rect = canvas.getBoundingClientRect();
-      const t = e.touches ? e.touches[0] : e;
-      return [t.clientX - rect.left, t.clientY - rect.top];
-    }
-    const idx = i;
-    function startStroke(e) {
-      e.preventDefault(); ds.isDrawing = true; const [x,y] = getPos(e);
-      ctx.beginPath();
-      if (pinyinEraserMode) { ctx.globalCompositeOperation = "destination-out"; ctx.lineWidth = 20; }
-      else { ctx.globalCompositeOperation = "source-over"; ctx.lineWidth = 4; }
-      ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#2d3748";
-      ds.currentStroke = pinyinEraserMode ? null : [[x],[y],[Date.now()]];
-      ctx.moveTo(x,y);
-    }
-    function moveStroke(e) {
-      if (!ds.isDrawing) return; e.preventDefault(); const [x,y] = getPos(e);
-      if (pinyinEraserMode) eraseStrokesAt(hwPinyinCellStrokes[idx], x, y, 10);
-      if (ds.currentStroke) { ds.currentStroke[0].push(x); ds.currentStroke[1].push(y); ds.currentStroke[2].push(Date.now()); }
-      ctx.lineTo(x,y); ctx.stroke();
-    }
-    function endStroke(e) {
-      if (!ds.isDrawing) return; e.preventDefault(); ds.isDrawing = false;
-      ctx.globalCompositeOperation = "source-over";
-      if (pinyinEraserMode) { const [x,y] = getPos(e); eraseStrokesAt(hwPinyinCellStrokes[idx], x, y, 10); }
-      const changed = pinyinEraserMode || (ds.currentStroke && ds.currentStroke[0].length > 0);
-      if (ds.currentStroke && ds.currentStroke[0].length > 0) hwPinyinCellStrokes[idx].push(ds.currentStroke);
-      if (changed) {
-        pinyinState.recognized = '';
-        hwPinyinCellRecognized[idx] = '';
-        hwPinyinCellCandidates[idx] = [];
-        const resEl = document.getElementById(`hwPyResult${idx}`);
-        const recEl = document.getElementById("pinyinRecognized");
-        if (resEl) resEl.textContent = '';
-        if (recEl) recEl.textContent = '';
-      }
-      ds.currentStroke = null;
-    }
-    canvas.addEventListener("mousedown", startStroke); canvas.addEventListener("mousemove", moveStroke);
-    canvas.addEventListener("mouseup", endStroke); canvas.addEventListener("mouseleave", endStroke);
-    canvas.addEventListener("touchstart", startStroke); canvas.addEventListener("touchmove", moveStroke); canvas.addEventListener("touchend", endStroke); canvas.addEventListener("touchcancel", endStroke);
-  }
+  initPinyinPadCanvases(HW_PINYIN_PAD);
 }
 
 function switchHwPinyinMode(mode) {
@@ -7776,12 +7693,10 @@ function clearPinyinCanvas() {
   pinyinState.recognized = '';
   const recEl = document.getElementById("pinyinRecognized"); if (recEl) recEl.textContent = '';
   const mode = localStorage.getItem("pinyin_input_mode") || "handwrite";
+  if (mode === 'handwrite') clearPinyinPadCanvases(HW_PINYIN_PAD);
   for (let i = 0; i < hwPinyinCharCount; i++) {
     if (mode === 'handwrite') {
-      hwPinyinCellStrokes[i] = [];
-      hwPinyinCellRecognized[i] = '';
-      const canvas = document.getElementById(`hwPyCanvas${i}`);
-      if (canvas) canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+      // cleared above (strokes, picks, canvas)
     } else {
       const input = document.getElementById(`hwPyInput${i}`);
       if (input) input.value = '';
@@ -7795,45 +7710,8 @@ function clearPinyinCanvas() {
   }
 }
 
-async function recognizePinyin() {
-  const recEl = document.getElementById("pinyinRecognized");
-  let anyStrokes = false;
-  for (let i = 0; i < hwPinyinCharCount; i++) {
-    if (hwPinyinCellStrokes[i].length > 0) { anyStrokes = true; break; }
-  }
-  if (!anyStrokes) return;
-  if (recEl) recEl.textContent = "识别中...";
-  try {
-    const results = await Promise.all(hwPinyinCellStrokes.map(async (strokes, i) => {
-      if (strokes.length === 0) return { top: '', candidates: [] };
-      const box = document.getElementById(`hwPyBox${i}`);
-      const w = box ? box.clientWidth : 200;
-      const h = box ? box.clientHeight : 180;
-      const res = await fetch("/api/handwriting", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ strokes, width: w, height: h }),
-      });
-      const data = await res.json();
-      try {
-        if (data[0] === "SUCCESS") {
-          const cands = sanitizePinyinCandidates((data[1][0][1] || []).filter(Boolean), strokes, w, h);
-          return { top: cands[0] || '', candidates: cands };
-        }
-      } catch(e) {}
-      return { top: '', candidates: [] };
-    }));
-    for (let i = 0; i < hwPinyinCharCount; i++) {
-      hwPinyinCellRecognized[i] = results[i].top || '';
-      hwPinyinCellCandidates[i] = results[i].candidates || [];
-      const resEl = document.getElementById(`hwPyResult${i}`);
-      if (resEl) resEl.textContent = results[i].top || (hwPinyinCellStrokes[i].length > 0 ? '?' : '');
-    }
-    const combined = results.map(r => r.top).join(' ').trim();
-    pinyinState.recognized = combined;
-    if (recEl) recEl.textContent = combined ? `识别结果: ${combined}` : "未识别出合法拼音，请重写或改用打字";
-  } catch(e) {
-    if (recEl) recEl.textContent = "识别失败，请重试";
-  }
+function recognizePinyin() {
+  return recognizePinyinPad(HW_PINYIN_PAD);
 }
 
 function getHwPinyinAnswer() {
@@ -7929,7 +7807,8 @@ async function hwPinyinSubmitLocked(q) {
   const userAnswer = getHwPinyinAnswer();
   if (!userAnswer) {
     const el = document.getElementById("pinyinRecognized");
-    if (el) el.textContent = mode === 'type' ? "请输入所有拼音" : "未识别出合法拼音，请把拼音写工整，或改用打字";
+    // Keep the recognizer's own message (which cell failed, login expired…).
+    if (el && (mode === 'type' || !el.textContent || el.textContent === "识别中...")) el.textContent = mode === 'type' ? "请输入所有拼音" : "未识别出合法拼音，请把拼音写工整，或改用打字";
     return;
   }
   const invalidPinyin = findInvalidPinyinSyllable(userAnswer);
@@ -8665,7 +8544,7 @@ function showHwReviewQuestion() {
           <button type="button" id="hwPyModeHw" class="${savedPyMode === 'handwrite' ? 'active' : ''}" onclick="switchHwPinyinMode('handwrite')">手写</button>
           <button type="button" id="hwPyModeType" class="${savedPyMode === 'type' ? 'active' : ''}" onclick="switchHwPinyinMode('type')">打字</button>
         </div>
-        <div class="game-pinyin-cells-row" style="grid-template-columns: repeat(${qChars.length >= 3 ? Math.ceil(qChars.length / 2) : qChars.length}, minmax(0, 200px))">${cellsHTML}</div>
+        <div class="game-pinyin-cells-row" style="grid-template-columns: repeat(${qChars.length >= 3 ? Math.ceil(qChars.length / 2) : qChars.length}, minmax(0, 280px))">${cellsHTML}</div>
         <div id="pinyinRecognized" style="font-size:18px;font-weight:700;color:#5a67d8;min-height:24px;text-align:center;margin-top:8px"></div>
         <div class="canvas-controls">
           <button class="canvas-btn" onclick="clearPinyinCanvas()">清除</button>
@@ -8748,6 +8627,7 @@ function showHwReviewQuestion() {
         gridEl.appendChild(dashH);
       }
     }
+    markUnusedGridCells(gridEl, cols, rows, cellSize, charCount);
     opts.innerHTML = `<div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap">
       <button type="button" id="hwReviewSubmitBtn" class="hw-quiz-opt-btn submit-hw" onclick="submitHwReviewHandwrite()">提交</button>
       ${skipQuestionButtonHTML('skipHwReviewQuestion()')}
@@ -8804,7 +8684,8 @@ async function submitHwReviewPinyinLocked(q) {
   const userInput = getHwPinyinAnswer();
   if (!userInput) {
     const el = document.getElementById("pinyinRecognized");
-    if (el) el.textContent = mode === 'type' ? "请输入所有拼音" : "未识别出合法拼音，请把拼音写工整，或改用打字";
+    // Keep the recognizer's own message (which cell failed, login expired…).
+    if (el && (mode === 'type' || !el.textContent || el.textContent === "识别中...")) el.textContent = mode === 'type' ? "请输入所有拼音" : "未识别出合法拼音，请把拼音写工整，或改用打字";
     return;
   }
   const invalidPinyin = findInvalidPinyinSyllable(userInput);
@@ -8880,7 +8761,7 @@ async function submitHwReviewHandwriteLocked(q) {
   }
   if (!hwQuizRecognizedResult) {
     const recEl = document.getElementById("hwQuizRecognized");
-    if (recEl) recEl.textContent = handwritingNotRecognizedMessage(hwCanvasStrokes);
+    if (recEl && keepRecognitionMessage(recEl.textContent) === "") recEl.textContent = handwritingNotRecognizedMessage(hwCanvasStrokes);
     return;
   }
 
@@ -8981,88 +8862,28 @@ async function finishHwReview() {
 }
 
 // --- Homework Quiz Canvas ---
+function clearHwQuizRecognition() {
+  hwQuizRecognizedResult = '';
+  hwQuizRecognizedResult2 = '';
+  const recEl = document.getElementById("hwQuizRecognized");
+  const recEl2 = document.getElementById("hwQuizRecognized2");
+  const statusEl = document.getElementById("hwQuizStatus");
+  if (recEl) recEl.textContent = '';
+  if (recEl2) recEl2.textContent = '';
+  if (statusEl) statusEl.textContent = '';
+}
+
 function initHwQuizCanvas() {
   hwCanvasStrokes = [];
   eraserMode = false;
   const canvas = document.getElementById("hwQuizCanvas");
   if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-
-  function getPos(e) {
-    const rect = canvas.getBoundingClientRect();
-    const t = e.touches ? e.touches[0] : e;
-    return [t.clientX - rect.left, t.clientY - rect.top];
-  }
-
-  function startStroke(e) {
-    e.preventDefault();
-    hwIsDrawing = true;
-    const [x, y] = getPos(e);
-    ctx.beginPath();
-    if (eraserMode) {
-      ctx.globalCompositeOperation = "destination-out";
-      ctx.lineWidth = 20;
-    } else {
-      ctx.globalCompositeOperation = "source-over";
-      ctx.lineWidth = 5;
-    }
-    ctx.lineCap = "round";
-    ctx.lineJoin = "round";
-    ctx.strokeStyle = "#2d3748";
-    hwCurrentStroke = eraserMode ? null : [[x], [y], [Date.now()]];
-    ctx.moveTo(x, y);
-  }
-
-  function moveStroke(e) {
-    if (!hwIsDrawing) return;
-    e.preventDefault();
-    const [x, y] = getPos(e);
-    if (eraserMode) {
-      eraseStrokesAt(hwCanvasStrokes, x, y, 10);
-    }
-    if (hwCurrentStroke) {
-      hwCurrentStroke[0].push(x);
-      hwCurrentStroke[1].push(y);
-      hwCurrentStroke[2].push(Date.now());
-    }
-    ctx.lineTo(x, y);
-    ctx.stroke();
-  }
-
-  function endStroke(e) {
-    if (!hwIsDrawing) return;
-    e.preventDefault();
-    hwIsDrawing = false;
-    ctx.globalCompositeOperation = "source-over";
-    if (eraserMode) {
-      const [x, y] = getPos(e);
-      eraseStrokesAt(hwCanvasStrokes, x, y, 10);
-    }
-    const changed = eraserMode || (hwCurrentStroke && hwCurrentStroke[0].length > 0);
-    if (hwCurrentStroke && hwCurrentStroke[0].length > 0) {
-      hwCanvasStrokes.push(hwCurrentStroke);
-    }
-    if (changed) {
-      hwQuizRecognizedResult = '';
-      hwQuizRecognizedResult2 = '';
-      const recEl = document.getElementById("hwQuizRecognized");
-      const recEl2 = document.getElementById("hwQuizRecognized2");
-      const statusEl = document.getElementById("hwQuizStatus");
-      if (recEl) recEl.textContent = '';
-      if (recEl2) recEl2.textContent = '';
-      if (statusEl) statusEl.textContent = '';
-    }
-    hwCurrentStroke = null;
-  }
-
-  canvas.addEventListener("mousedown", startStroke);
-  canvas.addEventListener("mousemove", moveStroke);
-  canvas.addEventListener("mouseup", endStroke);
-  canvas.addEventListener("mouseleave", endStroke);
-  canvas.addEventListener("touchstart", startStroke);
-  canvas.addEventListener("touchmove", moveStroke);
-  canvas.addEventListener("touchend", endStroke);
-  canvas.addEventListener("touchcancel", endStroke);
+  HW.attachInkPad(canvas, {
+    lineWidth: 5,
+    getStrokes: () => hwCanvasStrokes,
+    isEraser: () => eraserMode,
+    onChange: () => clearHwQuizRecognition(),
+  });
 }
 
 let hwQuizRecognizedResult = '';
@@ -9074,45 +8895,42 @@ function clearHwQuizCanvas() {
   hwQuizRecognizedResult2 = '';
   const canvas = document.getElementById("hwQuizCanvas");
   if (!canvas) return;
-  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  HW.clearCanvas(canvas);
   const recEl = document.getElementById("hwQuizRecognized"); if (recEl) recEl.textContent = '';
   const recEl2 = document.getElementById("hwQuizRecognized2"); if (recEl2) recEl2.textContent = '';
 }
 
-async function recognizeHwQuiz() {
-  if (hwCanvasStrokes.length === 0) return;
+// Shared by the homework writing question (识别 → #hwQuizRecognized2) and
+// the 订正 review (#hwQuizRecognized). Shows only what was recognised; a
+// result for ink that changed while in flight is dropped.
+function recognizeHwQuizCanvas(q, recId, setResult) {
+  if (hwCanvasStrokes.length === 0) return Promise.resolve();
   const canvas = document.getElementById("hwQuizCanvas");
-  const recEl = document.getElementById("hwQuizRecognized");
-  if (recEl) recEl.textContent = "识别中...";
-  try {
-    const q = hwReview.questions[hwReview.currentIndex];
-    const recognized = await recognizeHanziCanvasText(hwCanvasStrokes, hwQuizCellLayout, q ? q.answer : "", canvas);
-    if (!recognized.text) {
-      if (recEl) recEl.textContent = recognized.message;
-      hwQuizRecognizedResult = '';
-      return;
-    }
-    if (q && hanziAnswersMatch(recognized.text, q.answer)) {
-      const completenessErr = await validateCellStrokeCounts(hwCanvasStrokes, hwQuizCellLayout, q.answer);
-      if (completenessErr) {
-        if (recEl) recEl.textContent = completenessErr;
-        hwQuizRecognizedResult = '';
+  return HW.runRecognition([canvas], async (isStale) => {
+    const recEl = document.getElementById(recId);
+    const qualityMsg = checkStrokeQuality(hwCanvasStrokes, canvas);
+    if (qualityMsg) { if (recEl) recEl.textContent = qualityMsg; setResult(''); return; }
+    if (recEl) recEl.textContent = "识别中...";
+    try {
+      const recognized = await recognizeHanziCanvasText(hwCanvasStrokes, hwQuizCellLayout, q ? q.answer : "", canvas);
+      if (isStale()) return;
+      if (!recognized.text) {
+        if (recEl) recEl.textContent = recognized.message;
+        setResult('');
         return;
       }
-      const structureErr = await validateStrokeStructure(hwCanvasStrokes, hwQuizCellLayout, q.answer, splitStrokesByCellsMain);
-      if (structureErr) {
-        if (recEl) recEl.textContent = structureErr;
-        hwQuizRecognizedResult = '';
-        return;
-      }
+      const text = normalizeHanziAnswer(recognized.text);
+      setResult(text);
+      if (recEl) recEl.textContent = `识别结果: ${text}`;
+    } catch(e) {
+      if (!isStale() && recEl) recEl.textContent = "识别失败，请重试";
     }
-    hwQuizRecognizedResult = q && hanziAnswersMatch(recognized.text, q.answer)
-      ? q.answer
-      : normalizeHanziAnswer(recognized.text);
-    if (recEl) recEl.textContent = `识别结果: ${hwQuizRecognizedResult}`;
-  } catch(e) {
-    if (recEl) recEl.textContent = "识别失败，请重试";
-  }
+  });
+}
+
+function recognizeHwQuiz() {
+  const q = hwReview.questions[hwReview.currentIndex];
+  return recognizeHwQuizCanvas(q, "hwQuizRecognized", v => { hwQuizRecognizedResult = v; });
 }
 
 let hwQuizRecognizedResult2 = '';
@@ -9126,45 +8944,14 @@ function clearHwQuizCanvas2() {
   const canvas = document.getElementById("hwQuizCanvas");
   if (!canvas) return;
   canvas.style.cursor = "crosshair";
-  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
+  HW.clearCanvas(canvas);
   const recEl = document.getElementById("hwQuizRecognized2"); if (recEl) recEl.textContent = '';
   const recEl1 = document.getElementById("hwQuizRecognized"); if (recEl1) recEl1.textContent = '';
 }
 
-async function recognizeHwQuiz2() {
-  if (hwCanvasStrokes.length === 0) return;
-  const canvas = document.getElementById("hwQuizCanvas");
-  const recEl = document.getElementById("hwQuizRecognized2");
-  if (recEl) recEl.textContent = "识别中...";
-  try {
-    const q = hwQuiz.questions[hwQuiz.currentIndex];
-    const recognized = await recognizeHanziCanvasText(hwCanvasStrokes, hwQuizCellLayout, q ? q.answer : "", canvas);
-    if (!recognized.text) {
-      if (recEl) recEl.textContent = recognized.message;
-      hwQuizRecognizedResult2 = '';
-      return;
-    }
-    if (q && hanziAnswersMatch(recognized.text, q.answer)) {
-      const completenessErr = await validateCellStrokeCounts(hwCanvasStrokes, hwQuizCellLayout, q.answer);
-      if (completenessErr) {
-        if (recEl) recEl.textContent = completenessErr;
-        hwQuizRecognizedResult2 = '';
-        return;
-      }
-      const structureErr = await validateStrokeStructure(hwCanvasStrokes, hwQuizCellLayout, q.answer, splitStrokesByCellsMain);
-      if (structureErr) {
-        if (recEl) recEl.textContent = structureErr;
-        hwQuizRecognizedResult2 = '';
-        return;
-      }
-    }
-    hwQuizRecognizedResult2 = q && hanziAnswersMatch(recognized.text, q.answer)
-      ? q.answer
-      : normalizeHanziAnswer(recognized.text);
-    if (recEl) recEl.textContent = `识别结果: ${hwQuizRecognizedResult2}`;
-  } catch(e) {
-    if (recEl) recEl.textContent = "识别失败，请重试";
-  }
+function recognizeHwQuiz2() {
+  const q = hwQuiz.questions[hwQuiz.currentIndex];
+  return recognizeHwQuizCanvas(q, "hwQuizRecognized2", v => { hwQuizRecognizedResult2 = v; });
 }
 
 function submitHwQuiz() {
@@ -9182,13 +8969,14 @@ async function submitHwQuizLocked(lockedQ) {
   }
   if (!hwQuizRecognizedResult2) {
     const recEl = document.getElementById("hwQuizRecognized2");
-    if (recEl) recEl.textContent = handwritingNotRecognizedMessage(hwCanvasStrokes);
+    if (recEl && keepRecognitionMessage(recEl.textContent) === "") recEl.textContent = handwritingNotRecognizedMessage(hwCanvasStrokes);
     return;
   }
   // Check stroke order if enabled and answer is correct
   const q = hwQuiz.questions[hwQuiz.currentIndex];
-  // Correct recognition is accepted regardless of raw stroke count.
-  if (q && hanziAnswersMatch(hwQuizRecognizedResult2, q.answer)) {
+  // Correct recognition is accepted regardless of raw stroke count. The
+  // completeness gate runs whatever was recognised (no answer oracle).
+  if (q) {
     const completenessErr = await validateCellStrokeCounts(hwCanvasStrokes, hwQuizCellLayout, q.answer);
     if (completenessErr) {
       const statusEl = document.getElementById("hwQuizStatus");
@@ -9211,7 +8999,8 @@ async function submitHwQuizLocked(lockedQ) {
   if (strokeOrderEnabled && q && hanziAnswersMatch(hwQuizRecognizedResult2, q.answer)) {
     const canvas = document.getElementById("hwQuizCanvas");
     if (canvas && hwCanvasStrokes.length > 0) {
-      const strokeOk = await checkCanvasStrokeOrderGeneric(hwQuizRecognizedResult2, hwCanvasStrokes, canvas.width, canvas.height, document.getElementById("hwQuizStatus"), document.getElementById("hwQuizRecognized2"), function() {
+      const size = HW.canvasSize(canvas);
+      const strokeOk = await checkCanvasStrokeOrderGeneric(hwQuizRecognizedResult2, hwCanvasStrokes, size.width, size.height, document.getElementById("hwQuizStatus"), document.getElementById("hwQuizRecognized2"), function() {
         clearHwQuizCanvas2();
         const statusEl = document.getElementById("hwQuizStatus");
         if (statusEl) statusEl.textContent = "";

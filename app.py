@@ -1149,8 +1149,8 @@ app.jinja_env.globals["csrf_token"] = _generate_csrf_token
 def csrf_protect():
     if request.method in CSRF_SAFE_METHODS:
         return
-    # Skip CSRF for login/register (no session yet) and handwriting (external API proxy)
-    CSRF_EXEMPT = ("/api/login", "/api/register", "/api/handwriting", "/api/admin/login")
+    # Skip CSRF for login/register (no session yet)
+    CSRF_EXEMPT = ("/api/login", "/api/register", "/api/admin/login")
     if request.path in CSRF_EXEMPT:
         return
     # For JSON API requests, Content-Type: application/json is sufficient CSRF protection
@@ -3377,14 +3377,64 @@ def history_page():
     return render_template("history.html", username=session["username"])
 
 
+HANDWRITING_MAX_BYTES = 512 * 1024
+HANDWRITING_MAX_STROKES = 80
+HANDWRITING_MAX_POINTS = 2000      # per stroke
+HANDWRITING_MAX_TOTAL_POINTS = 20000
+
+
+def _is_number(v):
+    # Finite JSON number (NaN fails the comparison). Timestamps are ~1.7e12.
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and -1e15 < v < 1e15
+
+
+def _validate_handwriting_ink(data):
+    """Return (width, height, ink) or raise ValueError with a message."""
+    if not isinstance(data, dict):
+        raise ValueError("请求格式不对")
+    width, height = data.get("width"), data.get("height")
+    if not (_is_number(width) and _is_number(height) and 10 <= width <= 2000 and 10 <= height <= 2000):
+        raise ValueError("画布尺寸不对")
+    strokes = data.get("strokes")
+    if not isinstance(strokes, list) or not strokes or len(strokes) > HANDWRITING_MAX_STROKES:
+        raise ValueError("笔画数据不对")
+    ink = []
+    total = 0
+    for stroke in strokes:
+        if not isinstance(stroke, list) or len(stroke) not in (2, 3):
+            raise ValueError("笔画数据不对")
+        n = len(stroke[0]) if isinstance(stroke[0], list) else -1
+        if n < 1 or n > HANDWRITING_MAX_POINTS:
+            raise ValueError("笔画数据不对")
+        for part in stroke:
+            if not isinstance(part, list) or len(part) != n or not all(_is_number(v) for v in part):
+                raise ValueError("笔画数据不对")
+        total += n
+        if total > HANDWRITING_MAX_TOTAL_POINTS:
+            raise ValueError("笔画数据太多")
+        ink.append([list(part) for part in stroke])
+    return width, height, ink
+
+
 @app.route("/api/handwriting", methods=["POST"])
 def handwriting():
-    data = request.get_json()
+    if "user_id" not in session and not _is_admin():
+        return jsonify({"error": "登录已过期，请重新登录"}), 401
+    if (request.content_length or 0) > HANDWRITING_MAX_BYTES:
+        return jsonify({"error": "笔画数据太多"}), 413
+    # Several requests per submit (one per character cell, two per pinyin
+    # cell with a tone mark), so the limit is generous per child.
+    if _rate_limited(_rate_key("handwriting"), 120, 60):
+        return jsonify({"error": "识别太频繁，请稍等一会儿再试"}), 429
+    try:
+        width, height, ink = _validate_handwriting_ink(request.get_json(silent=True))
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
     payload = json.dumps({
         "input_type": 0,
         "requests": [{
-            "writing_guide": {"width": data["width"], "height": data["height"]},
-            "ink": data["strokes"],
+            "writing_guide": {"width": width, "height": height},
+            "ink": ink,
             "language": "zh",
         }],
     }).encode()
