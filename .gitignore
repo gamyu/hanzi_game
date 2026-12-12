@@ -32,3 +32,6 @@ Thumbs.db
 
 # Speech models (看字读音 ASR), downloaded on the server
 models/
+
+# Generated TTS audio cache
+.tts_cache/

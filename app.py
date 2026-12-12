@@ -1134,6 +1134,47 @@ def set_security_headers(response):
     return response
 
 
+# --- JSON errors for /api/* ---
+# API clients call `await res.json()`; an HTML error page makes that throw and
+# leaves the UI stuck. Malformed bodies, wrong types and unexpected crashes on
+# /api/ paths therefore always come back as JSON {"error": ...}.
+from werkzeug.exceptions import HTTPException as _HTTPException  # noqa: E402
+
+_API_ERROR_MESSAGES = {
+    400: "请求数据格式错误",
+    401: "未登录",
+    403: "没有权限",
+    404: "接口不存在",
+    405: "请求方法不支持",
+    413: "请求数据太大",
+    415: "请求数据格式错误",
+    429: "请求过于频繁，请稍后再试",
+}
+
+
+def _json_body() -> dict:
+    """Request JSON object, or {} for a missing/malformed/non-object body."""
+    data = request.get_json(force=True, silent=True)
+    return data if isinstance(data, dict) else {}
+
+
+@app.errorhandler(_HTTPException)
+def _api_http_error(e):
+    if not request.path.startswith("/api/") or (e.code or 500) < 400:
+        return e
+    code = e.code or 500
+    msg = _API_ERROR_MESSAGES.get(code) or ("服务器出错了，请稍后再试" if code >= 500 else "请求无效")
+    return jsonify({"error": msg}), code
+
+
+@app.errorhandler(500)
+def _api_internal_error(e):
+    # Flask has already logged the original exception at this point.
+    if not request.path.startswith("/api/"):
+        return e
+    return jsonify({"error": "服务器出错了，请稍后再试"}), 500
+
+
 # --- CSRF protection ---
 CSRF_SAFE_METHODS = frozenset(("GET", "HEAD", "OPTIONS"))
 
@@ -1793,6 +1834,8 @@ def init_db():
         db.execute("ALTER TABLE wrong_answer_events ADD COLUMN mastered INTEGER NOT NULL DEFAULT 0")
     if not _col_exists("wrong_answer_events", "mastered_at"):
         db.execute("ALTER TABLE wrong_answer_events ADD COLUMN mastered_at TIMESTAMP")
+    # Review mastery counts at most one correct review per app-local day.
+    db.execute("ALTER TABLE wrong_answer_events ADD COLUMN IF NOT EXISTS last_reviewed_on DATE")
     if not _col_exists("contact_messages", "image_name"):
         db.execute("ALTER TABLE contact_messages ADD COLUMN image_name TEXT NOT NULL DEFAULT ''")
     if not _col_exists("contact_messages", "image_mime"):
@@ -1902,6 +1945,146 @@ def _strip_tone(pinyin: str) -> str:
     return "".join(tone_map.get(c, c) for c in pinyin)
 
 
+# --- Reading-aware homophone handling (看拼音选字 / 听音选字) ---
+# An option is a homophone of the asked pinyin when ANY of its readings
+# (curriculum entries, 多音字 data, pypinyin heteronyms) equals it. Two such
+# options would both be correct, so they must never be offered together.
+_HAN_ONLY_RE = re.compile(r"^[\u3400-\u9fff\uf900-\ufaff]+$")
+
+
+def _norm_reading(pinyin) -> str:
+    return unicodedata.normalize("NFC", _string_value(pinyin)).strip().lower()
+
+
+@lru_cache(maxsize=1)
+def _curriculum_readings_index() -> dict:
+    idx: dict = {}
+
+    def add(text, py):
+        text, py = _string_value(text), _norm_reading(py)
+        if text and py:
+            idx.setdefault(text, set()).add(py)
+
+    for chars in CHARACTERS.values():
+        for c in chars:
+            add(c.get("char"), c.get("pinyin"))
+    for ws in WORDS.values():
+        for w in ws:
+            word, py = _string_value(w.get("word")), _string_value(w.get("pinyin"))
+            add(word, py)
+            syllables = py.split()
+            if len(word) == len(syllables) and len(word) > 1:
+                for ch, s in zip(word, syllables):
+                    add(ch, s)
+    for ch, pys in MULTI_PINYIN.items():
+        for py in pys:
+            add(ch, py)
+    for ch, readings in MULTI_PINYIN_EXAMPLES.items():
+        for py in readings:
+            add(ch, py)
+    return idx
+
+
+@lru_cache(maxsize=8192)
+def _text_readings(text: str) -> frozenset:
+    """Every known toned reading of a character (or word)."""
+    readings = set(_curriculum_readings_index().get(text, set()))
+    if len(text) == 1:
+        try:
+            import pypinyin
+            for py in pypinyin.pinyin(text, style=pypinyin.Style.TONE, heteronym=True)[0]:
+                readings.add(_norm_reading(py))
+        except Exception:
+            pass
+    return frozenset(readings)
+
+
+def _is_homophone_option(candidate: dict, target_pinyin: str) -> bool:
+    target = _norm_reading(target_pinyin)
+    if not target:
+        return False
+    if _norm_reading(candidate.get("pinyin")) == target:
+        return True
+    return target in _text_readings(_string_value(candidate.get("char")))
+
+
+def _pypinyin_reading_at(text: str, index: int) -> str:
+    """pypinyin's phrase-aware reading of text[index] ('' if unknown)."""
+    try:
+        import pypinyin
+        readings = pypinyin.pinyin(text, style=pypinyin.Style.TONE)
+    except Exception:
+        return ""
+    if len(readings) != len(text) or not readings[index]:
+        return ""
+    return _norm_reading(readings[index][0])
+
+
+def _listen_tts_text(char: str, pinyin: str, grade: str, lesson_num: int = 0) -> str:
+    """Text to speak for a 听音选字 question so the TTS says the asked reading.
+
+    Unambiguous characters are spoken alone. A 多音字 (or a character whose
+    default reading is not the asked one) is spoken inside a context word whose
+    phrase reading of that character is the asked one, e.g. 角 jué -> 角色.
+    Returns '' when no safe text exists; the caller then picks another item.
+    """
+    char = _string_value(char)
+    target = _norm_reading(pinyin)
+    if len(char) != 1:
+        return char  # 词语: TTS reads words with their phrase readings
+    if char not in MULTI_PINYIN and _pypinyin_reading_at(char, 0) == target:
+        return char
+    candidates = []
+    curated = MULTI_PINYIN_EXAMPLES.get(char, {}).get(pinyin, "")
+    if curated:
+        leading = re.split(r"[，,；;。！？!?（(]", curated, maxsplit=1)[0]
+        candidates.extend(p.strip() for p in re.split(r"[、/／]", leading))
+    candidates.append(_find_context_word(char, pinyin, grade, lesson_num))
+    candidates.extend(_char_word_examples(char, pinyin, grade))
+    for word in candidates:
+        if not word or len(word) < 2 or len(word) > 6 or char not in word:
+            continue
+        if not _HAN_ONLY_RE.match(word):
+            continue
+        if word.count(char) != 1:
+            continue
+        if _pypinyin_reading_at(word, word.index(char)) == target:
+            return word
+    return ""
+
+
+def _pick_listen_item(char_list: list, grade: str, lesson_num: int = 0):
+    """Pick (entry, tts_text) for 听音选字, skipping items the TTS could misread."""
+    pool = list(char_list)
+    random.shuffle(pool)
+    for entry in pool:
+        tts_text = _listen_tts_text(entry["char"], entry["pinyin"], grade, lesson_num)
+        if tts_text:
+            return entry, tts_text
+    return None, ""
+
+
+def _listen_question_payload(correct: dict, others: list, grade: str, tts_text: str) -> dict:
+    """Options for 听音选字: no option may share the spoken reading, and no
+    option may be another character of the spoken context word."""
+    pool = [c for c in others if not (tts_text != correct["char"] and c.get("char", "") in tts_text)]
+    distractors = _pick_distractors(correct, pool, key="char", exclude_homophones=True)
+    options = [correct["char"]] + [d["char"] for d in distractors]
+    random.shuffle(options)
+    q = {
+        "mode": "listen_to_char",
+        "question": correct["char"],
+        "question_pinyin": correct["pinyin"],
+        "options": options,
+        "correct_index": options.index(correct["char"]),
+        "answer": correct["char"],
+        "word_hint": _recognition_word_hint(correct["char"], correct["pinyin"], grade, "、".join(correct.get("words") or [])),
+    }
+    if tts_text and tts_text != correct["char"]:
+        q["tts_text"] = tts_text
+    return q
+
+
 def _generate_question(grade: str, mode: str) -> dict:
     """Generate a quiz question for the given grade and mode."""
     char_list = CHARACTERS.get(grade, [])
@@ -1947,21 +2130,13 @@ def _generate_question(grade: str, mode: str) -> dict:
         }
 
     if mode == "listen_to_char":
-        # TTS reads the character, pick correct character from options
-        # Exclude homophones so the player can distinguish by sound
-        distractors = _pick_distractors(correct, others, key="char",
-                                        exclude_homophones=True)
-        options = [correct["char"]] + [d["char"] for d in distractors]
-        random.shuffle(options)
-        return {
-            "mode": mode,
-            "question": correct["char"],
-            "question_pinyin": correct["pinyin"],
-            "options": options,
-            "correct_index": options.index(correct["char"]),
-            "answer": correct["char"],
-            "word_hint": _recognition_word_hint(correct["char"], correct["pinyin"], grade, "、".join(correct["words"])),
-        }
+        # TTS reads the character (or, for a 多音字, a context word with the
+        # asked reading); options never include a homophone of that reading.
+        picked, tts_text = _pick_listen_item(char_list, grade)
+        if not picked:
+            return {"error": "该年级暂无适合听音的字"}
+        others = [c for c in char_list if c["char"] != picked["char"]]
+        return _listen_question_payload(picked, others, grade, tts_text)
 
     if mode == "read_aloud":
         # Show character, user reads aloud — answer is pinyin (with tone marks)
@@ -2031,8 +2206,13 @@ def _pick_distractors(correct: dict, others: list, key: str, count: int = 3,
 
     Applies 字数 matching (single-char questions only yield single-char
     distractors; 2-char words only yield 2-char distractors; etc.) and
-    prefers harder distractors — 形近字, 同音字, 近音字 — before falling
-    back to random same-length picks.
+    prefers harder distractors — 形近字, 近音字 — before falling back to
+    random same-length picks.
+
+    Character options (看拼音选字 / 听音选字) never include a homophone of the
+    asked pinyin: any option with that reading would also be a correct
+    answer. exclude_homophones is kept for callers; for key="char" the
+    reading-aware exclusion always applies.
     """
     correct_val = correct[key]
     correct_pinyin = correct.get("pinyin", "")
@@ -2056,8 +2236,8 @@ def _pick_distractors(correct: dict, others: list, key: str, count: int = 3,
 
     candidates = [c for c in others if c[key] != correct_val and _same_len(c)]
 
-    if exclude_homophones:
-        candidates = [c for c in candidates if c.get("pinyin") != correct_pinyin]
+    if exclude_homophones or key == "char":
+        candidates = [c for c in candidates if not _is_homophone_option(c, correct_pinyin)]
 
     # --- Priority pools: harder distractors first ---
     priority: list = []
@@ -2077,14 +2257,11 @@ def _pick_distractors(correct: dict, others: list, key: str, count: int = 3,
             shape_sim = SIMILAR_SHAPE.get(correct_char, set())
             if shape_sim:
                 _add([c for c in candidates if c.get("char") in shape_sim])
-        # 2) 同音字 — exact pinyin match (skip when excluded, e.g. listen mode)
-        if not exclude_homophones and correct_pinyin:
-            _add([c for c in candidates if c.get("pinyin") == correct_pinyin])
-        # 3) 近音字 — same base syllable, different tone
+        # 2) 近音字 — same base syllable, different tone
         if correct_pinyin:
             base = _strip_tone(correct_pinyin)
             _add([c for c in candidates if _strip_tone(c.get("pinyin", "")) == base])
-        # 4) 同声母 / 同韵母 — further phonetic confusables
+        # 3) 同声母 / 同韵母 — further phonetic confusables
         if correct_pinyin:
             initial = _pinyin_initial(correct_pinyin)
             final = _pinyin_final(correct_pinyin)
@@ -2270,17 +2447,30 @@ def _generate_lesson_question(grade: str, mode: str, lessons: list) -> dict:
         }
 
     if mode == "listen_to_char":
-        distractors = _pick_distractors(correct, distractor_pool, key="char",
-                                        exclude_homophones=True)
-        options = [correct["char"]] + [d["char"] for d in distractors]
-        random.shuffle(options)
-        return {
-            "mode": mode, "question": correct["char"],
-            "question_pinyin": correct["pinyin"],
-            "options": options, "correct_index": options.index(correct["char"]),
-            "answer": correct["char"],
+        ln0 = lessons[0] if lessons else 0
+        picked, tts_text = _pick_listen_item(char_list, grade, ln0)
+        if not picked:
+            return {"error": "该课暂无适合听音的字"}
+        pool = [c for c in char_list if c["char"] != picked["char"]]
+        pool += [c for c in all_chars if c["char"] != picked["char"]]
+        return _listen_question_payload(picked, pool, grade, tts_text)
+
+    if mode == "pinyin_typing":
+        q = {
+            "mode": mode,
+            "question": correct["char"],
+            "answer": correct["pinyin"],
             "word_hint": _recognition_word_hint(correct["char"], correct["pinyin"], grade, "、".join(correct["words"])),
+            "display_char": correct["char"],
+            "display_pinyin": correct["pinyin"],
         }
+        if correct["char"] in MULTI_PINYIN:
+            q["is_polyphonic"] = True
+            ln0 = lessons[0] if lessons else 0
+            cw = _find_context_word(correct["char"], correct["pinyin"], grade, ln0)
+            if cw:
+                q["context_word"] = cw
+        return q
 
     if mode == "read_aloud":
         q = {
@@ -2306,19 +2496,25 @@ def index():
     return render_template("index.html")
 
 
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_\-\u3400-\u9fff\uf900-\ufaff]+$")
+
+
 @app.route("/api/register", methods=["POST"])
 def register():
     if _rate_limited(f"register:{_client_ip()}", 5, 60):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
-    data = request.get_json()
-    username = (data.get("username") or "").strip()
-    password = data.get("password") or ""
+    data = _json_body()
+    username = _string_value(data.get("username")).strip()
+    password = _string_value(data.get("password"))
 
     if not username or not password:
         return jsonify({"error": "用户名和密码不能为空"}), 400
     if len(username) > 20:
         return jsonify({"error": "用户名不能超过20个字符"}), 400
+    # New names only (existing accounts keep logging in with any name).
+    if not _USERNAME_RE.match(username):
+        return jsonify({"error": "用户名只能包含汉字、字母、数字、下划线和短横线"}), 400
     if len(password) < 4:
         return jsonify({"error": "密码至少需要4个字符"}), 400
 
@@ -2343,9 +2539,9 @@ def login():
     if _rate_limited(f"login:{_client_ip()}", 10, 60):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
-    data = request.get_json()
-    username = (data.get("username") or "").strip()
-    password = data.get("password") or ""
+    data = _json_body()
+    username = _string_value(data.get("username")).strip()
+    password = _string_value(data.get("password"))
 
     if not username or not password:
         return jsonify({"error": "用户名和密码不能为空"}), 400
@@ -2500,8 +2696,8 @@ def user_set_email():
         return jsonify({"error": "未登录"}), 401
     if _rate_limited(_rate_key("set_email"), 10, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
-    data = request.get_json(force=True, silent=True) or {}
-    email = (data.get("email") or "").strip()
+    data = _json_body()
+    email = _string_value(data.get("email")).strip()
     current_pw = data.get("current_password") or ""
     if not _looks_like_email(email):
         return jsonify({"error": "请输入有效的邮箱地址"}), 400
@@ -2534,13 +2730,13 @@ def user_send_reset_code():
     """
     if _rate_limited(f"send_reset_code:{_client_ip()}", 5, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     target = data.get("target") or ""
     if target != "login":
         return jsonify({"error": "无效请求"}), 400
 
     db = get_db()
-    username = (data.get("username") or "").strip()
+    username = _string_value(data.get("username")).strip()
     if not username:
         return jsonify({"error": "请输入用户名"}), 400
     user = db.execute(
@@ -2575,7 +2771,7 @@ def user_change_password():
     """
     if _rate_limited(_rate_key("change_pw"), 10, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     target = data.get("target") or ""
     mode = data.get("mode") or ""
     new_pw = data.get("new_password") or ""
@@ -2587,7 +2783,7 @@ def user_change_password():
 
     if mode == "code" and target == "login" and "user_id" not in session:
         # Forgot-login flow: username + code identifies the account.
-        username = (data.get("username") or "").strip()
+        username = _string_value(data.get("username")).strip()
         if not username:
             return jsonify({"error": "请输入用户名"}), 400
         user = db.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
@@ -2624,9 +2820,9 @@ def user_change_password():
 def parent_login():
     if _rate_limited(f"parent_login:{_client_ip()}", 10, 60):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
-    data = request.get_json(force=True, silent=True) or {}
-    username = (data.get("username") or "").strip()
-    password = data.get("password") or ""
+    data = _json_body()
+    username = _string_value(data.get("username")).strip()
+    password = _string_value(data.get("password"))
     if not username or not password:
         return jsonify({"error": "用户名和家长密码不能为空"}), 400
     db = get_db()
@@ -2663,8 +2859,8 @@ def parent_set_password():
     if _rate_limited(f"parent_set_password:{_client_ip()}", 10, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
-    data = request.get_json(force=True, silent=True) or {}
-    username = (data.get("username") or "").strip()
+    data = _json_body()
+    username = _string_value(data.get("username")).strip()
     child_password = data.get("child_password") or ""
     new_pw = data.get("new_password") or ""
 
@@ -2710,7 +2906,7 @@ def parent_change_password():
     if not uid:
         return jsonify({"error": "需要家长登录"}), 401
 
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     current_pw = data.get("current_parent_password") or ""
     new_pw = data.get("new_password") or ""
     if not current_pw:
@@ -2870,7 +3066,7 @@ def parent_set_plan():
     if not uid:
         return jsonify({"error": "需要家长登录"}), 401
 
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     grade = data.get("grade", "")
     rec_grade = data.get("recognition_grade") or grade
     wrt_grade = data.get("writing_grade") or grade
@@ -3145,17 +3341,17 @@ def contact_api():
     if _rate_limited(_rate_key("contact"), 5, 300):
         return jsonify({"error": "提交过于频繁，请稍后再试"}), 429
 
-    data = request.get_json(force=True, silent=True) or {}
-    subject = (data.get("subject") or "").strip()[:200]
-    message = (data.get("message") or "").strip()
-    reply_email = (data.get("reply_email") or "").strip()[:200]
+    data = _json_body()
+    subject = _string_value(data.get("subject")).strip()[:200]
+    message = _string_value(data.get("message")).strip()
+    reply_email = _string_value(data.get("reply_email")).strip()[:200]
     if not message:
         return jsonify({"error": "请填写留言内容"}), 400
     if len(message) > 4000:
         return jsonify({"error": "留言过长（4000字以内）"}), 400
 
     user_id = session.get("user_id")
-    username = session.get("username", "") or (data.get("username") or "").strip()[:50]
+    username = session.get("username", "") or _string_value(data.get("username")).strip()[:50]
     image_attachment, image_error = _parse_contact_image(data.get("image"))
     if image_error:
         return jsonify({"error": image_error}), 400
@@ -3469,7 +3665,7 @@ def recognition_report_api():
     if _rate_limited(f"recognition_report:{session['user_id']}", 8, 300):
         return jsonify({"error": "提交过于频繁，请稍后再试"}), 429
 
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     username = session.get("username", "")
     subject = "识别错误报告"
     message = "\n".join([
@@ -3656,25 +3852,32 @@ def recognition_correct_api():
     })
 
 
+_WRONG_PINYIN_RE = re.compile(r"^[a-zA-Z\u00c0-\u024f\u01cd-\u01dc\u0300-\u036f ]*$")
+
+
 @app.route("/api/wrong_answers", methods=["GET", "POST"])
 def wrong_answers_api():
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
 
     if request.method == "POST":
-        data = request.get_json(force=True, silent=True)
-        if not data:
+        data = _json_body()
+        character = _string_value(data.get("character")).strip()
+        pinyin = _string_value(data.get("pinyin")).strip()
+        grade = _string_value(data.get("grade")).strip()
+        mode = _string_value(data.get("mode")).strip()
+        words = _string_value(data.get("words"))
+        if (not character or len(character) > 12 or not _HAN_ONLY_RE.match(character)
+                or len(pinyin) > 60 or not _WRONG_PINYIN_RE.match(pinyin)
+                or len(grade) > 20 or mode not in MODE_LABELS
+                or len(words) > 200 or any(c in words for c in "<>")):
             return jsonify({"error": "无效的请求数据"}), 400
         db = get_db()
-        words = data.get("words", "")
-        if data.get("mode") != "dictation_handwrite":
-            words = _recognition_word_hint(
-                data.get("character", ""), data.get("pinyin", ""),
-                data.get("grade", ""), words,
-            )
+        if mode != "dictation_handwrite":
+            words = _recognition_word_hint(character, pinyin, grade, words)
         db.execute(
             "INSERT INTO wrong_answers (user_id, character, pinyin, words, grade, mode) VALUES (%s, %s, %s, %s, %s, %s)",
-            (session["user_id"], data["character"], data["pinyin"], words, data["grade"], data["mode"]),
+            (session["user_id"], character, pinyin, words, grade, mode),
         )
         db.commit()
         return jsonify({"ok": True})
@@ -3834,14 +4037,12 @@ def _build_review_question(data):
         }, ""
 
     if question_mode == "listen_to_char":
-        distractors = _pick_distractors(correct, others, key="char", exclude_homophones=True)
-        options = [character] + [d["char"] for d in distractors]
-        random.shuffle(options)
-        return {
-            "mode": question_mode, "question": character, "question_pinyin": pinyin,
-            "options": options, "correct_index": options.index(character),
-            "answer": character, "word_hint": words,
-        }, ""
+        tts_text = _listen_tts_text(character, pinyin, grade)
+        if not tts_text:
+            return None, "该字暂不支持听音题"
+        resp = _listen_question_payload(correct, others, grade, tts_text)
+        resp["word_hint"] = words
+        return resp, ""
 
     if question_mode == "dictation_handwrite":
         payload = {"mode": question_mode, "question": pinyin, "answer": character}
@@ -3854,41 +4055,60 @@ def _build_review_question(data):
     return None, f"Unknown mode: {mode}"
 
 
+REVIEW_MASTERY_DAYS = 3
+
+
 @app.route("/api/review_done", methods=["POST"])
 def review_done():
     """Mark a wrong-book event as reviewed after a correct answer."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
 
-    data = request.get_json()
+    data = _json_body()
     event_id = data.get("event_id")
-    character = data.get("character", "")
-    mode = data.get("mode", "")
+    character = _string_value(data.get("character", ""))
+    mode = _string_value(data.get("mode", ""))
     db = get_db()
 
     if event_id:
+        event_id = _int_or(event_id, 0)
+        if not (0 < event_id < 2**31):
+            return jsonify({"error": "错题不存在"}), 404
+        today = _today()
         row = db.execute(
-            "SELECT id, review_count, mastered FROM wrong_answer_events WHERE id = %s AND user_id = %s",
+            """SELECT id, review_count, mastered, last_reviewed_on FROM wrong_answer_events
+               WHERE id = %s AND user_id = %s FOR UPDATE""",
             (event_id, session["user_id"]),
         ).fetchone()
         if not row:
             return jsonify({"error": "错题不存在"}), 404
-        next_count = (row["review_count"] or 0) + 1
-        if next_count >= 3:
+        count = row["review_count"] or 0
+        # Mastery needs correct reviews on REVIEW_MASTERY_DAYS different days:
+        # repeating the same word several times on one day counts once.
+        if row["mastered"] or (row["last_reviewed_on"] is not None and row["last_reviewed_on"] >= today):
+            db.commit()
+            return jsonify({
+                "ok": True, "review_count": count, "mastered": bool(row["mastered"]),
+                "counted": False, "already_reviewed_today": not row["mastered"],
+                "message": "已经掌握啦" if row["mastered"] else "今天已经复习过这个字/词啦，明天再来巩固",
+            })
+        next_count = count + 1
+        if next_count >= REVIEW_MASTERY_DAYS:
             db.execute(
                 """UPDATE wrong_answer_events
-                   SET review_count = %s, mastered = 1,
+                   SET review_count = %s, mastered = 1, last_reviewed_on = %s,
                        mastered_at = COALESCE(mastered_at, CURRENT_TIMESTAMP)
                    WHERE id = %s""",
-                (next_count, event_id),
+                (next_count, today, event_id),
             )
         else:
             db.execute(
-                "UPDATE wrong_answer_events SET review_count = %s WHERE id = %s",
-                (next_count, event_id),
+                "UPDATE wrong_answer_events SET review_count = %s, last_reviewed_on = %s WHERE id = %s",
+                (next_count, today, event_id),
             )
         db.commit()
-        return jsonify({"ok": True, "review_count": next_count, "mastered": next_count >= 3})
+        return jsonify({"ok": True, "review_count": next_count,
+                        "mastered": next_count >= REVIEW_MASTERY_DAYS, "counted": True})
 
     # Backward-compatible path for older open wrong-answer records.
     db.execute(
@@ -4069,7 +4289,7 @@ def admin_login():
     if _rate_limited(f"admin_login:{_client_ip()}", 5, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
-    data = request.get_json(force=True, silent=True)
+    data = _json_body()
     if not data:
         return jsonify({"error": "无效的请求数据"}), 400
     if not (ADMIN_PASSWORD_HASH or _legacy_admin_pw):
@@ -4241,7 +4461,7 @@ def admin_user_details(user_id):
 def admin_adjust_user_coins(user_id):
     if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     try:
         target_coins = int(data.get("coins"))
     except (TypeError, ValueError):
@@ -4270,7 +4490,7 @@ def admin_adjust_user_streaks(user_id):
     """Overwrite a user's coin streak counters after admin-verified issues."""
     if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
-    data = request.get_json(force=True, silent=True) or {}
+    data = _json_body()
     try:
         recognition_streak = int(data.get("recognition_streak"))
         writing_streak = int(data.get("writing_streak"))
@@ -5129,9 +5349,9 @@ def shop_buy():
 
 @app.route("/homework")
 def homework_page():
-    if "user_id" not in session:
-        return redirect(url_for("index"))
-    return render_template("homework.html", username=session["username"])
+    # The old standalone homework page is retired: homework lives in the main
+    # page (same streak/attempt rules). Keep old bookmarks working.
+    return redirect(url_for("index"))
 
 
 HOMEWORK_LOCK_NAMESPACE = 91
@@ -5738,19 +5958,18 @@ def homework_preview(assignment_id):
                 "display_char": correct["char"], "display_pinyin": correct["pinyin"],
             })
         elif mode == "listen_to_char":
-            distractors = _pick_distractors(correct, others, key="char",
-                                            exclude_homophones=True)
-            options = [correct["char"]] + [d["char"] for d in distractors]
-            random.shuffle(options)
-            questions.append({
-                "mode": mode, "question": correct["char"],
-                "question_pinyin": correct["pinyin"],
-                "options": options, "correct_index": options.index(correct["char"]),
-                "answer": correct["char"],
-                "word_hint": _recognition_word_hint(correct["char"], correct["pinyin"], grade, "、".join(correct["words"])),
-                "display_char": correct["char"], "display_pinyin": correct["pinyin"],
-            })
+            # Skip a 多音字 the TTS could read with another pronunciation
+            # when no context word with the asked reading is available.
+            tts_text = _listen_tts_text(correct["char"], correct["pinyin"], grade, lesson_num)
+            if not tts_text:
+                continue
+            q = _listen_question_payload(correct, others, grade, tts_text)
+            q["display_char"] = correct["char"]
+            q["display_pinyin"] = correct["pinyin"]
+            questions.append(q)
 
+    if not questions:
+        return jsonify({"error": "该课暂无可预习的题目"}), 400
     random.shuffle(questions)
     # Preview attempts are issued so every report carries an attempt_id;
     # settlement always treats source='preview' as neutral (预习不计连击).
@@ -6370,7 +6589,7 @@ def admin_add_game_usage_record(user_id):
     if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
-    data = request.get_json(silent=True) or {}
+    data = _json_body()
     usage_date = str(data.get("date") or "").strip()
     purpose = str(data.get("purpose") or "").strip()
     try:
@@ -6440,13 +6659,88 @@ def admin_void_game_usage_record(user_id, record_id):
     return jsonify({"ok": True})
 
 
-@app.route("/api/tts")
-def tts():
-    text = request.args.get("text", "").strip()
-    if not text:
-        return "Missing text", 400
+# --- TTS (edge-tts) ---
+# Login required, short Chinese text only, per-user rate limits. Generated
+# audio is cached in memory (LRU) and on disk, so every character is
+# synthesized once; all synthesis runs on one long-lived event loop thread
+# per worker process (no asyncio.run per request) with a timeout, and
+# concurrent requests for the same clip share one synthesis.
+import threading as _tts_threading  # noqa: E402
+from collections import OrderedDict as _TtsOrderedDict  # noqa: E402
 
-    elongate = request.args.get("elongate", "false") == "true"
+TTS_VERSION = "2"           # bump when voice/rate changes (clients send ?v=)
+TTS_MAX_CHARS = 12          # single characters and short context words
+TTS_TIMEOUT_SECONDS = 15
+_TTS_TEXT_RE = re.compile(r"^[\u3400-\u9fff\uf900-\ufaff，。！？、～]+$")
+_TTS_MEM_MAX = 512
+_TTS_DISK_MAX_FILES = 20000
+_TTS_CACHE_DIR = os.environ.get("TTS_CACHE_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), ".tts_cache")
+_tts_mem_cache = _TtsOrderedDict()
+_tts_lock = _tts_threading.Lock()
+_tts_inflight: dict = {}
+_tts_loop_state = {"loop": None, "pid": None}
+_tts_disk_state = {"count": None}
+
+
+def _tts_event_loop():
+    with _tts_lock:
+        loop = _tts_loop_state["loop"]
+        if loop is None or loop.is_closed() or _tts_loop_state["pid"] != os.getpid():
+            loop = asyncio.new_event_loop()
+            _tts_threading.Thread(target=loop.run_forever, name="tts-loop", daemon=True).start()
+            _tts_loop_state["loop"] = loop
+            _tts_loop_state["pid"] = os.getpid()
+        return loop
+
+
+def _tts_cache_key(text, elongate):
+    return hashlib.sha256(f"{TTS_VERSION}|{int(bool(elongate))}|{text}".encode("utf-8")).hexdigest()
+
+
+def _tts_disk_path(key):
+    return os.path.join(_TTS_CACHE_DIR, key[:2], key + ".mp3")
+
+
+def _tts_disk_get(key):
+    try:
+        with open(_tts_disk_path(key), "rb") as f:
+            data = f.read()
+        return data or None
+    except OSError:
+        return None
+
+
+def _tts_disk_put(key, data):
+    try:
+        if _tts_disk_state["count"] is None:
+            count = 0
+            if os.path.isdir(_TTS_CACHE_DIR):
+                for _root, _dirs, files in os.walk(_TTS_CACHE_DIR):
+                    count += len(files)
+            _tts_disk_state["count"] = count
+        if _tts_disk_state["count"] >= _TTS_DISK_MAX_FILES:
+            return
+        path = _tts_disk_path(key)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        _tts_disk_state["count"] += 1
+    except OSError:
+        pass
+
+
+def _tts_mem_put(key, data):
+    with _tts_lock:
+        _tts_mem_cache[key] = data
+        _tts_mem_cache.move_to_end(key)
+        while len(_tts_mem_cache) > _TTS_MEM_MAX:
+            _tts_mem_cache.popitem(last=False)
+
+
+def _tts_synthesize(text, elongate):
     spoken_text = "，".join([text + "～～～～"] * 3) if elongate else text
 
     async def generate_audio():
@@ -6458,8 +6752,85 @@ def tts():
                 buf.write(chunk["data"])
         return buf.getvalue()
 
-    audio_data = asyncio.run(generate_audio())
-    return Response(audio_data, mimetype="audio/mpeg")
+    fut = asyncio.run_coroutine_threadsafe(generate_audio(), _tts_event_loop())
+    try:
+        return fut.result(timeout=TTS_TIMEOUT_SECONDS)
+    except BaseException:
+        fut.cancel()
+        raise
+
+
+def _tts_audio(text, elongate):
+    """Cached audio bytes for (text, elongate); raises on synthesis failure."""
+    key = _tts_cache_key(text, elongate)
+    with _tts_lock:
+        data = _tts_mem_cache.get(key)
+        if data is not None:
+            _tts_mem_cache.move_to_end(key)
+            return key, data
+    data = _tts_disk_get(key)
+    if data is not None:
+        _tts_mem_put(key, data)
+        return key, data
+    with _tts_lock:
+        waiter = _tts_inflight.get(key)
+        owner = waiter is None
+        if owner:
+            waiter = {"event": _tts_threading.Event(), "data": None, "error": None}
+            _tts_inflight[key] = waiter
+    if not owner:
+        waiter["event"].wait(TTS_TIMEOUT_SECONDS + 1)
+        if waiter["data"]:
+            return key, waiter["data"]
+        raise RuntimeError(waiter["error"] or "tts failed")
+    try:
+        data = _tts_synthesize(text, elongate)
+        if not data:
+            raise RuntimeError("empty audio")
+        waiter["data"] = data
+        _tts_mem_put(key, data)
+        _tts_disk_put(key, data)
+        return key, data
+    except Exception as e:
+        waiter["error"] = str(e) or e.__class__.__name__
+        raise
+    finally:
+        with _tts_lock:
+            _tts_inflight.pop(key, None)
+        waiter["event"].set()
+
+
+@app.route("/api/tts")
+def tts():
+    if "user_id" not in session:
+        return jsonify({"error": "未登录"}), 401
+    text = request.args.get("text", "").strip()
+    if not text:
+        return jsonify({"error": "缺少文字"}), 400
+    if len(text) > TTS_MAX_CHARS or not _TTS_TEXT_RE.match(text):
+        return jsonify({"error": "只支持朗读简短的汉字"}), 400
+    if _rate_limited(_rate_key("tts"), 240, 60):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+
+    elongate = request.args.get("elongate", "false") == "true"
+    key = _tts_cache_key(text, elongate)
+    with _tts_lock:
+        cached = key in _tts_mem_cache
+    if not cached and not os.path.exists(_tts_disk_path(key)):
+        if _rate_limited(_rate_key("tts_synth"), 60, 60):
+            return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+    try:
+        key, audio_data = _tts_audio(text, elongate)
+    except Exception as e:
+        app.logger.warning("tts failed for %r: %s", text, e)
+        return jsonify({"error": "语音暂时无法播放，请稍后再试"}), 502
+    resp = Response(audio_data, mimetype="audio/mpeg")
+    if request.args.get("v") == TTS_VERSION:
+        resp.headers["Cache-Control"] = "private, max-age=31536000, immutable"
+    else:
+        resp.headers["Cache-Control"] = "private, max-age=86400"
+    resp.set_etag(key)
+    return resp.make_conditional(request)
 
 
 # ---------------------------------------------------------------------------

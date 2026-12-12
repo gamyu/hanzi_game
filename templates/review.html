@@ -409,6 +409,8 @@
 
   .quiz-x:hover { color: #e53e3e; }
 
+  .tts-needs-tap { animation: ttsNeedsTap 1s ease-in-out infinite; }
+  @keyframes ttsNeedsTap { 0%,100% { transform: scale(1); } 50% { transform: scale(1.15); } }
   .listen-btn {
     font-size: 48px;
     background: none;
@@ -679,7 +681,7 @@
 </div>
 
 <script>
-function esc(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
 {
   const _origFetch = window.fetch;
   window.fetch = function(url, opts) {
@@ -813,7 +815,8 @@ function switchTab(tab) {
 }
 
 async function loadWrongAnswers() {
-  document.getElementById("dateLabel").textContent = date ? `${date} - {{ username }}` : "{{ username }}";
+  const pageUsername = {{ username|tojson }};
+  document.getElementById("dateLabel").textContent = date ? `${date} - ${pageUsername}` : pageUsername;
   document.getElementById("filterSummary").textContent = "加载中...";
 
   const type = document.getElementById("reviewTypeFilter").value;
@@ -908,13 +911,60 @@ async function loadMastered() {
 }
 
 // --- TTS helper ---
+// One persistent <audio> element, unlocked by the first tap so that
+// auto-play after a fetch also works on iOS (FE-09). The URL carries the TTS
+// version so the long browser cache is safe; play() rejections are handled
+// by asking for a tap on the speaker button.
+const TTS_VERSION = "2";
+const TTS_SILENT_WAV = "data:audio/wav;base64,UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
 let ttsAudio = null;
+let ttsUnlocked = false;
+function getTtsAudio() {
+  if (!ttsAudio) {
+    ttsAudio = new Audio();
+    ttsAudio.preload = "auto";
+  }
+  return ttsAudio;
+}
+function unlockTtsAudio() {
+  if (ttsUnlocked) return;
+  ttsUnlocked = true;
+  const a = getTtsAudio();
+  if (a._ttsUrl) return; // already used for real audio inside a gesture
+  a.src = TTS_SILENT_WAV;
+  const p = a.play();
+  if (p && p.then) p.then(() => { if (!a._ttsUrl) a.pause(); }).catch(() => { ttsUnlocked = false; });
+}
+["pointerdown", "touchend", "keydown"].forEach(ev =>
+  document.addEventListener(ev, unlockTtsAudio, { capture: true, passive: true }));
+function markListenButtonsNeedTap(on) {
+  document.querySelectorAll(".listen-btn, .hw-listen-btn").forEach(b => b.classList.toggle("tts-needs-tap", !!on));
+}
+function ttsUrl(text) {
+  return `/api/tts?v=${TTS_VERSION}&text=${encodeURIComponent(text)}&elongate=true`;
+}
+
 function speakText(text) {
-  if (ttsAudio) { ttsAudio.pause(); ttsAudio.currentTime = 0; }
-  const url = `/api/tts?text=${encodeURIComponent(text)}&elongate=true`;
-  ttsAudio = new Audio(url);
-  ttsAudio.volume = 1.0;
-  ttsAudio.play();
+  if (!text) return;
+  const a = getTtsAudio();
+  try { a.pause(); } catch (e) {}
+  const url = ttsUrl(text);
+  if (a._ttsUrl !== url) {
+    a._ttsUrl = url;
+    a.src = url;
+  } else {
+    try { a.currentTime = 0; } catch (e) {}
+  }
+  a.volume = 1.0;
+  markListenButtonsNeedTap(false);
+  const playing = a.play();
+  if (playing && playing.catch) playing.catch(err => {
+    if (err && err.name === "NotAllowedError") markListenButtonsNeedTap(true);
+  });
+}
+let reviewTtsText = "";
+function replayReviewAudio() {
+  if (reviewTtsText) speakText(reviewTtsText);
 }
 
 // --- Review quiz ---
@@ -928,6 +978,9 @@ function startReview() {
   reviewQueue = [...wrongItems];
   reviewIndex = 0;
   reviewCorrect = 0;
+  reviewCountedToday = 0;
+  reviewAlreadyToday = 0;
+  reviewMasteredNow = 0;
   reviewTotal = reviewQueue.length;
   document.getElementById("quizOverlay").classList.add("active");
   loadReviewQuestion();
@@ -979,7 +1032,7 @@ async function loadReviewQuestion() {
 function renderReviewQuestion(q, item) {
   const box = document.getElementById("quizBox");
   const progress = `<div class="quiz-progress">第 ${reviewIndex + 1} / ${reviewTotal} 题</div>`;
-  const modeTag = `<div class="quiz-mode-tag">${MODE_LABELS[q.mode] || q.mode}</div>`;
+  const modeTag = `<div class="quiz-mode-tag">${esc(MODE_LABELS[q.mode] || q.mode)}</div>`;
   const closeBtn = '<button class="quiz-x" onclick="closeQuiz()" title="关闭">&times;</button>';
   const autoNext = autoNextControlHTML();
   reviewCellLayout = null;
@@ -1490,10 +1543,10 @@ async function checkReviewHandwritingLocked(btn) {
   reportReviewAttempt(q, reviewRecognizedText === answer, reviewRecognizedText);
   if (reviewRecognizedText === answer) {
     reviewCorrect++;
-    hint.innerHTML = `<div class="dictation-result correct">${answer} ✓</div>`;
-    await markReviewed(item);
+    hint.innerHTML = `<div class="dictation-result correct">${esc(answer)} ✓</div>`;
+    await markReviewed(item, hint);
   } else {
-    hint.innerHTML = `<div class="dictation-result wrong">${reviewRecognizedText} ✗</div><div style="margin-top:8px;font-size:20px;font-weight:700;color:#48bb78">正确答案: ${answer}</div>`;
+    hint.innerHTML = `<div class="dictation-result wrong">${esc(reviewRecognizedText)} ✗</div><div style="margin-top:8px;font-size:20px;font-weight:700;color:#48bb78">正确答案: ${esc(answer)}</div>`;
   }
 
   advanceOrWait(() => {
@@ -1519,10 +1572,10 @@ async function checkPinyinTyping(btn) {
   reportReviewAttempt(q, isCorrect, userAnswer);
   if (isCorrect) {
     reviewCorrect++;
-    hint.innerHTML = `<div class="dictation-result correct">${answer} ✓</div>${q.word_hint ? `<div>组词: ${esc(q.word_hint)}</div>` : ""}`;
-    await markReviewed(item);
+    hint.innerHTML = `<div class="dictation-result correct">${esc(answer)} ✓</div>${q.word_hint ? `<div>组词: ${esc(q.word_hint)}</div>` : ""}`;
+    await markReviewed(item, hint);
   } else {
-    hint.innerHTML = `<div class="dictation-result wrong">${esc(userAnswer)} ✗</div><div style="margin-top:8px;font-size:20px;font-weight:700;color:#48bb78">正确答案: ${answer}</div>${q.word_hint ? `<div style="margin-top:6px">组词: ${esc(q.word_hint)}</div>` : ""}`;
+    hint.innerHTML = `<div class="dictation-result wrong">${esc(userAnswer)} ✗</div><div style="margin-top:8px;font-size:20px;font-weight:700;color:#48bb78">正确答案: ${esc(answer)}</div>${q.word_hint ? `<div style="margin-top:6px">组词: ${esc(q.word_hint)}</div>` : ""}`;
   }
 
   advanceOrWait(() => {
@@ -1534,14 +1587,14 @@ async function checkPinyinTyping(btn) {
 function renderLegacyChoiceQuestion(q, item) {
   const box = document.getElementById("quizBox");
   const progress = `<div class="quiz-progress">第 ${reviewIndex + 1} / ${reviewTotal} 题</div>`;
-  const modeTag = `<div class="quiz-mode-tag">${MODE_LABELS[q.mode] || q.mode}</div>`;
+  const modeTag = `<div class="quiz-mode-tag">${esc(MODE_LABELS[q.mode] || q.mode)}</div>`;
   const closeBtn = '<button class="quiz-x" onclick="closeQuiz()" title="关闭">&times;</button>';
   const autoNext = autoNextControlHTML();
 
   if (q.mode === "dictation_handwrite") {
     box.innerHTML = `
       ${closeBtn}${progress}${autoNext}${modeTag}
-      <div class="quiz-question pinyin-display">${q.question}</div>
+      <div class="quiz-question pinyin-display">${esc(q.question)}</div>
       <input class="dictation-input" id="dictInput" placeholder="写出词语" autocomplete="off">
       <br>
       <button class="dictation-submit" onclick="checkDictation(this)">确认</button>
@@ -1565,23 +1618,24 @@ function renderLegacyChoiceQuestion(q, item) {
   if (q.mode === "listen_to_char") {
     box.innerHTML = `
       ${closeBtn}${progress}${autoNext}${modeTag}
-      <div>听读音，选汉字</div>
-      <button class="listen-btn" onclick="speakText('${q.question}')">&#128264;</button>
+      <div>${q.tts_text ? "听词语，选出词里的字" : "听读音，选汉字"}</div>
+      <button class="listen-btn" onclick="replayReviewAudio()">&#128264;</button>
       <div class="quiz-options" id="quizOpts"></div>
       <div class="quiz-hint" id="quizHint"></div>
     `;
-    setTimeout(() => speakText(q.question), 200);
+    reviewTtsText = q.tts_text || q.question;
+    setTimeout(() => speakText(reviewTtsText), 200);
   } else if (q.mode === "char_to_pinyin") {
     box.innerHTML = `
       ${closeBtn}${progress}${autoNext}${modeTag}
-      <div class="quiz-question">${q.question}</div>
+      <div class="quiz-question">${esc(q.question)}</div>
       <div class="quiz-options" id="quizOpts"></div>
       <div class="quiz-hint" id="quizHint"></div>
     `;
   } else {
     box.innerHTML = `
       ${closeBtn}${progress}${autoNext}${modeTag}
-      <div class="quiz-question pinyin-display">${q.question}</div>
+      <div class="quiz-question pinyin-display">${esc(q.question)}</div>
       <div class="quiz-options" id="quizOpts"></div>
       <div class="quiz-hint" id="quizHint"></div>
     `;
@@ -1597,12 +1651,36 @@ function renderLegacyChoiceQuestion(q, item) {
   });
 }
 
-async function markReviewed(item) {
-  await fetch("/api/review_done", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ event_id: item.event_id, character: item.character, mode: item.mode }),
-  });
+// Mastery needs correct reviews on 3 different days (FE-19): the server
+// counts one review per word per day; same-day repeats are practice only.
+let reviewCountedToday = 0;
+let reviewAlreadyToday = 0;
+let reviewMasteredNow = 0;
+async function markReviewed(item, hintEl) {
+  let data = null;
+  try {
+    const res = await fetch("/api/review_done", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event_id: item.event_id, character: item.character, mode: item.mode }),
+    });
+    data = await res.json();
+  } catch (e) {
+    data = null;
+  }
+  if (!data || !data.ok) return;
+  if (data.counted === false) {
+    reviewAlreadyToday++;
+    if (hintEl) {
+      const note = document.createElement("div");
+      note.className = "review-input-note";
+      note.textContent = "今天已复习过，明天再来巩固";
+      hintEl.appendChild(note);
+    }
+  } else {
+    reviewCountedToday++;
+    if (data.mastered) reviewMasteredNow++;
+  }
 }
 
 async function handleReviewAnswer(btn, idx, q, item) {
@@ -1614,7 +1692,6 @@ async function handleReviewAnswer(btn, idx, q, item) {
   if (idx === q.correct_index) {
     btn.classList.add("correct");
     reviewCorrect++;
-    await markReviewed(item);
   } else {
     btn.classList.add("wrong");
     allBtns[q.correct_index].classList.add("correct");
@@ -1624,6 +1701,7 @@ async function handleReviewAnswer(btn, idx, q, item) {
   if (q.word_hint) {
     hint.textContent = `组词: ${q.word_hint}`;
   }
+  if (idx === q.correct_index) await markReviewed(item, hint);
 
   advanceOrWait(() => {
     reviewIndex++;
@@ -1646,10 +1724,10 @@ async function checkDictation(btn) {
   const hint = document.getElementById("quizHint");
   if (userAnswer === answer) {
     reviewCorrect++;
-    hint.innerHTML = `<div class="dictation-result correct">${answer} ✓</div>`;
-    await markReviewed(item);
+    hint.innerHTML = `<div class="dictation-result correct">${esc(answer)} ✓</div>`;
+    await markReviewed(item, hint);
   } else {
-    hint.innerHTML = `<div class="dictation-result wrong">${userAnswer} ✗</div><div style="margin-top:8px;font-size:20px;font-weight:700;color:#48bb78">正确答案: ${answer}</div>`;
+    hint.innerHTML = `<div class="dictation-result wrong">${esc(userAnswer)} ✗</div><div style="margin-top:8px;font-size:20px;font-weight:700;color:#48bb78">正确答案: ${esc(answer)}</div>`;
   }
 
   advanceOrWait(() => {
@@ -1667,8 +1745,9 @@ function showReviewResult() {
       复习完成!<br>
       <span class="score">${reviewCorrect} / ${reviewTotal}</span> 正确率 ${pct}%
     </div>
+    <div class="review-input-note" style="margin-bottom:12px">${reviewMasteredNow ? `新掌握 ${reviewMasteredNow} 个。` : ""}${reviewAlreadyToday ? "今天已复习，明天再来巩固。" : ""}同一个字/词每天只记一次复习，在 3 天里都答对才算掌握。</div>
     <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap">
-      <button class="quiz-close" onclick="restartReview()">再来一轮</button>
+      <button class="quiz-close" onclick="restartReview()">再练一轮</button>
       <button class="quiz-close" style="background:#a0aec0" onclick="closeQuiz()">返回列表</button>
     </div>
   `;
