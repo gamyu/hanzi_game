@@ -1,0 +1,3 @@
+# Optional: server-side speech checking for 看字读音 (read aloud).
+# pip install -r requirements-asr.txt, then download the model (see README).
+vosk>=0.3.44

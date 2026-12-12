@@ -29,3 +29,6 @@ hanzi_game.env
 # OS files
 .DS_Store
 Thumbs.db
+
+# Speech models (看字读音 ASR), downloaded on the server
+models/
