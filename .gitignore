@@ -29,3 +29,6 @@ hanzi_game.env
 # OS files
 .DS_Store
 Thumbs.db
+
+# Generated TTS audio cache
+.tts_cache/

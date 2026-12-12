@@ -230,6 +230,8 @@
     margin-bottom: 4px;
   }
 
+  .tts-needs-tap { animation: ttsNeedsTap 1s ease-in-out infinite; }
+  @keyframes ttsNeedsTap { 0%,100% { transform: scale(1); } 50% { transform: scale(1.15); } }
   .listen-btn {
     width: 100px;
     height: 100px;
@@ -2696,7 +2698,7 @@ function renderUserBar() {
     : `<button class="admin-link" onclick="showAdminLogin()">管理员</button>`;
   if (state.user) {
     bar.innerHTML = `
-      <span style="cursor:pointer" onclick="switchToHomeworkView()">${state.user}</span>
+      <span style="cursor:pointer" onclick="switchToHomeworkView()">${escapeHtml(state.user)}</span>
       <a class="user-btn" href="/review" target="_blank" rel="noopener" onclick="return openReviewNav(event)">复习</a>
       <button class="user-btn" onclick="showShop()">商店</button>
       <button class="user-btn" onclick="showLeaderboard()">排行榜</button>
@@ -2756,7 +2758,7 @@ async function refreshCpwEmailStatus() {
     const res = await fetch("/api/user/security_status");
     const data = await res.json();
     if (data.has_email) {
-      statusEl.innerHTML = `✓ 找回邮箱: <strong>${data.email_masked}</strong> · <a href="#" onclick="event.preventDefault();toggleCpwEmailEdit(true)" style="color:#5a67d8">修改</a>`;
+      statusEl.innerHTML = `✓ 找回邮箱: <strong>${escapeHtml(data.email_masked)}</strong> · <a href="#" onclick="event.preventDefault();toggleCpwEmailEdit(true)" style="color:#5a67d8">修改</a>`;
     } else {
       statusEl.innerHTML = `⚠ 尚未设置找回邮箱 · <a href="#" onclick="event.preventDefault();toggleCpwEmailEdit(true)" style="color:#5a67d8">立即设置</a>`;
     }
@@ -3140,7 +3142,7 @@ async function loadLeaderboard(mode, tabBtn) {
     const isMe = state.user && r.username === state.user;
     return `<div class="lb-row${isMe ? " me" : ""}">
       <div class="lb-rank ${rankClass}">${r.rank}</div>
-      <div class="lb-name">${r.username}</div>
+      <div class="lb-name">${escapeHtml(r.username)}</div>
       <div class="lb-score">${r.total_score}分<span class="lb-acc">${r.accuracy}%</span></div>
     </div>`;
   }).join("");
@@ -3507,8 +3509,8 @@ async function refreshAdminUsers() {
     return;
   }
   list.innerHTML = data.users.map(u => `
-    <div class="admin-item-row" style="cursor:pointer" onclick="showUserDetail(${u.id}, '${u.username}')">
-      <span style="flex:1"><strong>${u.username}</strong></span>
+    <div class="admin-item-row" style="cursor:pointer" data-user-id="${Number(u.id) || 0}" data-username="${escapeHtml(u.username)}" onclick="showUserDetail(Number(this.dataset.userId), this.dataset.username)">
+      <span style="flex:1"><strong>${escapeHtml(u.username)}</strong></span>
       <span style="font-size:12px;color:#718096;margin-right:8px">总分${u.total_score} | 题${u.total_questions} | 正确率${u.accuracy}% | 错题${u.wrong_count} | 已掌握${u.mastered_count}</span>
       <span style="font-size:12px;color:#d69e2e">${u.coins}币 ${u.game_minutes}分钟</span>
     </div>
@@ -3634,7 +3636,7 @@ async function showUserDetail(userId, username) {
     html += '<table style="width:100%;border-collapse:collapse"><tr style="background:#f7fafc"><th style="padding:4px 6px;text-align:left">日期</th><th>年级</th><th>模式</th><th>题数</th><th>正确</th><th>得分</th></tr>';
     data.scores.forEach(s => {
       const acc = s.total_questions > 0 ? Math.round(s.correct_answers / s.total_questions * 100) : 0;
-      html += `<tr style="border-bottom:1px solid #f0f0f0"><td style="padding:4px 6px">${s.date}</td><td style="text-align:center">${s.grade}</td><td style="text-align:center">${modeLabels[s.mode] || s.mode}</td><td style="text-align:center">${s.total_questions}</td><td style="text-align:center">${s.correct_answers}(${acc}%)</td><td style="text-align:center;font-weight:700;color:#5a67d8">${s.score}</td></tr>`;
+      html += `<tr style="border-bottom:1px solid #f0f0f0"><td style="padding:4px 6px">${escapeHtml(s.date)}</td><td style="text-align:center">${escapeHtml(s.grade)}</td><td style="text-align:center">${escapeHtml(modeLabels[s.mode] || s.mode)}</td><td style="text-align:center">${s.total_questions}</td><td style="text-align:center">${s.correct_answers}(${acc}%)</td><td style="text-align:center;font-weight:700;color:#5a67d8">${s.score}</td></tr>`;
     });
     html += '</table></div>';
   }
@@ -3650,7 +3652,7 @@ async function showUserDetail(userId, username) {
     html += '<table style="width:100%;border-collapse:collapse"><tr style="background:#f7fafc"><th style="padding:4px 6px;text-align:left">字/词</th><th>拼音</th><th>组词</th><th>模式</th><th>复习次数</th><th>日期</th></tr>';
     wrongShow.forEach(w => {
       const rcColor = w.review_count === 0 ? '#e53e3e' : w.review_count >= 2 ? '#38a169' : '#d69e2e';
-      html += `<tr style="border-bottom:1px solid #f0f0f0"><td style="padding:4px 6px;font-size:18px;font-weight:700">${w.character}</td><td>${w.pinyin}</td><td style="font-size:12px">${w.words}</td><td style="text-align:center;font-size:12px">${modeLabels[w.mode] || w.mode}</td><td style="text-align:center;color:${rcColor};font-weight:700">${w.review_count}</td><td style="font-size:12px">${w.date}</td></tr>`;
+      html += `<tr style="border-bottom:1px solid #f0f0f0"><td style="padding:4px 6px;font-size:18px;font-weight:700">${escapeHtml(w.character)}</td><td>${escapeHtml(w.pinyin)}</td><td style="font-size:12px">${escapeHtml(w.words)}</td><td style="text-align:center;font-size:12px">${escapeHtml(modeLabels[w.mode] || w.mode)}</td><td style="text-align:center;color:${rcColor};font-weight:700">${Number(w.review_count) || 0}</td><td style="font-size:12px">${escapeHtml(w.date)}</td></tr>`;
     });
     html += '</table></div>';
     if (wrongTotal > 10) {
@@ -3665,7 +3667,7 @@ async function showUserDetail(userId, username) {
   } else {
     html += '<div style="max-height:150px;overflow-y:auto;font-size:13px;display:flex;flex-wrap:wrap;gap:6px">';
     data.mastered.forEach(m => {
-      html += `<span style="background:#c6f6d5;padding:2px 8px;border-radius:8px;font-weight:600">${m.character}</span>`;
+      html += `<span style="background:#c6f6d5;padding:2px 8px;border-radius:8px;font-weight:600">${escapeHtml(m.character)}</span>`;
     });
     html += '</div>';
   }
@@ -3762,7 +3764,7 @@ async function loadAdminHomework() {
         ? ' <span style="font-size:11px;padding:1px 5px;background:#ebf4ff;color:#5a67d8;border-radius:3px;margin-right:4px">分册复习</span>'
         : ' <span style="font-size:11px;padding:1px 5px;background:#f0fff4;color:#2f855a;border-radius:3px;margin-right:4px">按课作业</span>';
       html += `<div class="admin-item-row" style="flex-wrap:wrap;gap:4px">
-        <span>${modeTag}<strong>${u.username}</strong> — 认:${recGradeShort}第${u.recognition_lesson}/${u.rec_total_lessons||u.total_lessons}${unit} 写:${wrtGradeShort}第${u.writing_lesson}/${u.wrt_total_lessons||u.total_lessons}${unit}</span>
+        <span>${modeTag}<strong>${escapeHtml(u.username)}</strong> — 认:${recGradeShort}第${u.recognition_lesson}/${u.rec_total_lessons||u.total_lessons}${unit} 写:${wrtGradeShort}第${u.writing_lesson}/${u.wrt_total_lessons||u.total_lessons}${unit}</span>
         <span style="font-size:12px;color:#718096">认${recPct}% 写${wrtPct}%</span>
       </div>`;
       // Today's assignments
@@ -4060,7 +4062,7 @@ async function loadDailyLog() {
         const gs = g.grade ? (g.grade[0] + g.grade[g.grade.length-1]) : "";
         const ml = modeLabels[g.mode] || g.mode;
         const acc = g.total_questions > 0 ? Math.round(g.correct_answers / g.total_questions * 100) : 0;
-        html += `<div class="day-item">游戏 ${gs} ${ml}: ${g.total_questions}题 正确率${acc}% 得分${g.score}</div>`;
+        html += `<div class="day-item">游戏 ${escapeHtml(gs)} ${escapeHtml(ml)}: ${g.total_questions}题 正确率${acc}% 得分${g.score}</div>`;
       });
     }
     if (day.game_usage && day.game_usage.length > 0) {
@@ -4308,8 +4310,8 @@ function renderQuestion(q) {
 
   // Question display
   if (q.mode === "char_to_pinyin") {
-    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${q.question}</span>` : q.question;
-    const contextHint = q.context_word ? ` <span style="font-size:28px;color:#718096">(${q.context_word})</span>` : '';
+    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${escapeHtml(q.question)}</span>` : escapeHtml(q.question);
+    const contextHint = q.context_word ? ` <span style="font-size:28px;color:#718096">(${escapeHtml(q.context_word)})</span>` : '';
     area.innerHTML = `
       <div class="question-label">请选择正确的拼音</div>
       <div class="question-char">${charHtml}${contextHint}</div>
@@ -4317,36 +4319,37 @@ function renderQuestion(q) {
   } else if (q.mode === "pinyin_to_char") {
     area.innerHTML = `
       <div class="question-label">请选择正确的汉字</div>
-      <div class="question-pinyin">${q.question}</div>
+      <div class="question-pinyin">${escapeHtml(q.question)}</div>
     `;
   } else if (q.mode === "listen_to_char") {
     area.innerHTML = `
-      <div class="question-label">听读音，选汉字</div>
-      <button class="listen-btn" onclick="speakChar('${q.question}')">&#128264;</button>
+      <div class="question-label">${q.tts_text ? "听词语，选出词里的字" : "听读音，选汉字"}</div>
+      <button class="listen-btn" onclick="replayQuestionAudio()">&#128264;</button>
     `;
     // Auto-play on load
-    setTimeout(() => speakChar(q.question), 300);
+    questionTtsText = q.tts_text || q.question;
+    setTimeout(() => { if (state.currentQ === q) speakQuestion(q); }, 300);
   } else if (q.mode === "pinyin_typing") {
-    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${q.question}</span>` : q.question;
-    const contextHint = q.context_word ? ` <span style="font-size:28px;color:#718096">(${q.context_word})</span>` : '';
+    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${escapeHtml(q.question)}</span>` : escapeHtml(q.question);
+    const contextHint = q.context_word ? ` <span style="font-size:28px;color:#718096">(${escapeHtml(q.context_word)})</span>` : '';
     area.innerHTML = `
       <div class="question-label">请给汉字注音</div>
       <div class="question-char">${charHtml}${contextHint}</div>
     `;
   } else if (q.mode === "read_aloud") {
-    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${q.question}</span>` : q.question;
-    const contextHint = q.context_word ? ` <span style="font-size:28px;color:#718096">(${q.context_word})</span>` : '';
+    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${escapeHtml(q.question)}</span>` : escapeHtml(q.question);
+    const contextHint = q.context_word ? ` <span style="font-size:28px;color:#718096">(${escapeHtml(q.context_word)})</span>` : '';
     area.innerHTML = `
       <div class="question-label">请朗读这个字</div>
       <div class="question-char">${charHtml}${contextHint}</div>
     `;
   } else if (q.mode === "dictation_handwrite") {
     const hintLine = q.homophone_hint
-      ? `<div class="question-homophone-hint">提示：${q.homophone_hint}</div>`
+      ? `<div class="question-homophone-hint">提示：${escapeHtml(q.homophone_hint)}</div>`
       : '';
     area.innerHTML = `
       <div class="question-label">看拼音写词语</div>
-      <div class="question-pinyin">${q.question}</div>
+      <div class="question-pinyin">${escapeHtml(q.question)}</div>
       ${hintLine}
     `;
   }
@@ -4385,7 +4388,7 @@ function renderQuestion(q) {
     const qChars = q.question.split("");
     const cellsHTML = qChars.map((ch, i) => `
       <div class="game-pinyin-cell">
-        <div class="game-pinyin-cell-char">${ch}</div>
+        <div class="game-pinyin-cell-char">${escapeHtml(ch)}</div>
         <div class="pinyin-fourline-box" id="gamePyBox${i}" style="width:100%;height:180px;display:${savedPyMode === 'handwrite' ? 'block' : 'none'}">
           <div class="pinyin-fourline-lines">
             <div class="pline pline-1"></div><div class="pline pline-2"></div><div class="pline pline-3"></div>
@@ -4575,7 +4578,7 @@ async function handleAnswer(selected, q, btn) {
     btn.classList.add("correct");
     state.correctAnswers += 1;
     const points = awardCorrectPoints();
-    hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; 组词: ${q.word_hint}`;
+    hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; 组词: ${escapeHtml(q.word_hint)}`;
     deliverAttemptReport(q, { correct: true, answer: chosen });
     pulseComboBox();
     updateScoreboard();
@@ -4591,7 +4594,7 @@ async function handleAnswer(selected, q, btn) {
   updateScoreboard();
   if (!(await reportGameMiss(q, { correct: false, answer: chosen }, hint))) return;
   allBtns[q.correct_index].classList.add("reveal");
-  hint.innerHTML = `<span class="wrong-text">答错了!</span><br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${q.answer}</span><br><span style="color:#718096">组词: ${q.word_hint}</span>`;
+  hint.innerHTML = `<span class="wrong-text">答错了!</span><br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${escapeHtml(q.answer)}</span><br><span style="color:#718096">组词: ${escapeHtml(q.word_hint)}</span>`;
   waitForContinue(loadQuestion, hint, 1600);
 }
 
@@ -4626,7 +4629,7 @@ async function handleDictationAnswer(userInput, q) {
   }
   updateScoreboard();
   if (!(await reportGameMiss(q, { correct: false, answer: userInput }, hint))) return;
-  hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${escapeHtml(userInput)}<br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${q.answer}</span>`;
+  hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${escapeHtml(userInput)}<br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${escapeHtml(q.answer)}</span>`;
   playStrokeAnimation(q.answer, hint);
   waitForContinue(loadQuestion, hint, 1600);
 }
@@ -5008,8 +5011,18 @@ function toggleStrokeOrder(on) {
 }
 
 // Play stroke order animation after answer submission
+// Decorative only: it must never throw, so a HanziWriter CDN failure (offline,
+// blocked) cannot abort a handler before its 继续 button exists (FE-12).
 function playStrokeAnimation(answer, containerEl) {
-  if (!strokeAnimEnabled || !containerEl) return;
+  if (!strokeAnimEnabled || !containerEl || !answer) return;
+  if (typeof HanziWriter === "undefined") return;
+  try {
+    playStrokeAnimationUnsafe(String(answer), containerEl);
+  } catch (e) {
+    console.warn("stroke animation unavailable", e);
+  }
+}
+function playStrokeAnimationUnsafe(answer, containerEl) {
   const chars = answer.split("");
   const wrap = document.createElement("div");
   wrap.style.cssText = "display:flex;gap:4px;justify-content:center;flex-wrap:wrap;margin-top:8px";
@@ -5024,20 +5037,25 @@ function playStrokeAnimation(answer, containerEl) {
   let idx = 0;
   function animNext() {
     if (idx >= chars.length) return;
-    const writer = HanziWriter.create(`_strokeAnim${idx}`, chars[idx], {
-      width: 80, height: 80, padding: 4,
-      strokeAnimationSpeed: 2,
-      delayBetweenStrokes: 150,
-      showCharacter: false,
-      showOutline: true,
-      outlineColor: '#e2e8f0',
-      strokeColor: '#2d3748',
-    });
-    const curIdx = idx;
-    idx++;
-    writer.animateCharacter({
-      onComplete: function() { animNext(); }
-    });
+    try {
+      const writer = HanziWriter.create(`_strokeAnim${idx}`, chars[idx], {
+        width: 80, height: 80, padding: 4,
+        strokeAnimationSpeed: 2,
+        delayBetweenStrokes: 150,
+        showCharacter: false,
+        showOutline: true,
+        outlineColor: '#e2e8f0',
+        strokeColor: '#2d3748',
+        // idx is already advanced below; skip a character whose data failed.
+        onLoadCharDataError: function() { animNext(); },
+      });
+      idx++;
+      writer.animateCharacter({
+        onComplete: function() { animNext(); }
+      });
+    } catch (e) {
+      console.warn("stroke animation failed", e);
+    }
   }
   animNext();
 }
@@ -6045,7 +6063,7 @@ async function submitGamePinyinLocked(q) {
   if (isCorrect) {
     state.correctAnswers += 1;
     const points = awardCorrectPoints();
-    hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
+    hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; ${q.word_hint ? '组词: ' + escapeHtml(q.word_hint) : ''}`;
     deliverAttemptReport(q, { correct: true, answer: userAnswer });
     pulseComboBox();
     updateScoreboard();
@@ -6061,7 +6079,7 @@ async function submitGamePinyinLocked(q) {
   if (!(await reportGameMiss(q, { correct: false, answer: userAnswer }, hint))) return;
   hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${escapeHtml(userAnswer)}
     ${correctAnswerFeedbackHTML(q)}
-    <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
+    <span style="color:#718096">${q.word_hint ? '<br>组词: ' + escapeHtml(q.word_hint) : ''}</span>`;
   waitForContinue(loadQuestion, hint, 1600);
 }
 
@@ -6202,21 +6220,69 @@ function renderStreakBarUI(s, fillId, labelId, rewardId, markersId) {
 }
 
 // --- TTS (edge-tts via server) ---
+// One persistent <audio> element, unlocked by the first tap so that
+// auto-play after a fetch also works on iOS (FE-09). The URL carries the TTS
+// version so the long browser cache is safe; play() rejections are handled
+// by asking for a tap on the speaker button.
+const TTS_VERSION = "2";
+const TTS_SILENT_WAV = "data:audio/wav;base64,UklGRnQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YVAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgA==";
 let ttsAudio = null;
+let ttsUnlocked = false;
+function getTtsAudio() {
+  if (!ttsAudio) {
+    ttsAudio = new Audio();
+    ttsAudio.preload = "auto";
+  }
+  return ttsAudio;
+}
+function unlockTtsAudio() {
+  if (ttsUnlocked) return;
+  ttsUnlocked = true;
+  const a = getTtsAudio();
+  if (a._ttsUrl) return; // already used for real audio inside a gesture
+  a.src = TTS_SILENT_WAV;
+  const p = a.play();
+  if (p && p.then) p.then(() => { if (!a._ttsUrl) a.pause(); }).catch(() => { ttsUnlocked = false; });
+}
+["pointerdown", "touchend", "keydown"].forEach(ev =>
+  document.addEventListener(ev, unlockTtsAudio, { capture: true, passive: true }));
+function markListenButtonsNeedTap(on) {
+  document.querySelectorAll(".listen-btn, .hw-listen-btn").forEach(b => b.classList.toggle("tts-needs-tap", !!on));
+}
+function ttsUrl(text) {
+  return `/api/tts?v=${TTS_VERSION}&text=${encodeURIComponent(text)}&elongate=true`;
+}
 
 function speakChar(char) {
-  // Stop any currently playing audio
-  if (ttsAudio) {
-    ttsAudio.pause();
-    ttsAudio.currentTime = 0;
+  if (!char) return;
+  const a = getTtsAudio();
+  try { a.pause(); } catch (e) {}
+  const url = ttsUrl(char);
+  if (a._ttsUrl !== url) {
+    a._ttsUrl = url;
+    a.src = url;
+  } else {
+    try { a.currentTime = 0; } catch (e) {}
   }
+  a.volume = 1.0;
+  markListenButtonsNeedTap(false);
+  // play() rejects when a view switch pauses it early (expected) or when the
+  // browser blocks auto-play: then the kid taps the pulsing speaker button.
+  const playing = a.play();
+  if (playing && playing.catch) playing.catch(err => {
+    if (err && err.name === "NotAllowedError") markListenButtonsNeedTap(true);
+  });
+}
 
-  const url = `/api/tts?text=${encodeURIComponent(char)}&elongate=true`;
-  ttsAudio = new Audio(url);
-  ttsAudio.volume = 1.0;
-  // play() rejects when a view switch pauses it early; that is expected.
-  const playing = ttsAudio.play();
-  if (playing && playing.catch) playing.catch(() => {});
+// 听音选字: a 多音字 is spoken inside a context word (q.tts_text) so the
+// TTS uses the asked reading.
+let questionTtsText = "";
+function speakQuestion(q) {
+  questionTtsText = (q && (q.tts_text || q.question)) || "";
+  speakChar(questionTtsText);
+}
+function replayQuestionAudio() {
+  if (questionTtsText) speakChar(questionTtsText);
 }
 
 // --- Speech Recognition (看字读音 mode) ---
@@ -7439,10 +7505,10 @@ function showHwQuizQuestion() {
 
   if (q.mode === "pinyin_typing") {
     // 给汉字注音 mode: per-character cells with handwrite/type toggle
-    const contextHint = q.context_word ? `<span style="font-size:24px;color:#718096;margin-left:8px">(${q.context_word})</span>` : '';
+    const contextHint = q.context_word ? `<span style="font-size:24px;color:#718096;margin-left:8px">(${escapeHtml(q.context_word)})</span>` : '';
     const charDisplay = q.question.length > 1
-      ? q.question.split('').map(c => `<span style="margin:0 8px">${c}</span>`).join('')
-      : q.question;
+      ? q.question.split('').map(c => `<span style="margin:0 8px">${escapeHtml(c)}</span>`).join('')
+      : escapeHtml(q.question);
     const charStyle = (q.context_word || q.is_polyphonic) ? ' style="color:#5a67d8"' : '';
     area.innerHTML = `<div class="hw-quiz-label">请给汉字注音</div><div class="hw-quiz-char"${charStyle}>${charDisplay}${contextHint}</div>`;
     opts.style.display = "flex";
@@ -7455,7 +7521,7 @@ function showHwQuizQuestion() {
     const qChars = q.question.split("");
     const cellsHTML = qChars.map((ch, i) => `
       <div class="game-pinyin-cell">
-        <div class="game-pinyin-cell-char">${ch}</div>
+        <div class="game-pinyin-cell-char">${escapeHtml(ch)}</div>
         <div class="pinyin-fourline-box" id="hwPyBox${i}" style="width:100%;height:180px;display:${savedPyMode === 'handwrite' ? 'block' : 'none'}">
           <div class="pinyin-fourline-lines">
             <div class="pline pline-1"></div><div class="pline pline-2"></div><div class="pline pline-3"></div>
@@ -7505,8 +7571,8 @@ function showHwQuizQuestion() {
       setTimeout(() => focusPinyinInputById('hwPyInput0'), 200);
     }
   } else if (q.mode === "char_to_pinyin") {
-    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${q.question}</span>` : q.question;
-    const contextHint = q.context_word ? ` <span style="font-size:24px;color:#718096">(${q.context_word})</span>` : '';
+    const charHtml = (q.context_word || q.is_polyphonic) ? `<span style="color:#5a67d8">${escapeHtml(q.question)}</span>` : escapeHtml(q.question);
+    const contextHint = q.context_word ? ` <span style="font-size:24px;color:#718096">(${escapeHtml(q.context_word)})</span>` : '';
     area.innerHTML = `<div class="hw-quiz-label">请选择正确的拼音</div><div class="hw-quiz-char">${charHtml}${contextHint}</div>`;
     opts.style.display = "grid";
     // Re-shuffle options for retries
@@ -7519,10 +7585,10 @@ function showHwQuizQuestion() {
     }
     const correctIdx = options.indexOf(q.answer);
     opts.innerHTML = options.map((opt, i) =>
-      `<button class="hw-quiz-opt-btn" onclick="hwQuizAnswer(${i}, ${correctIdx})">${opt}</button>`
+      `<button class="hw-quiz-opt-btn" onclick="hwQuizAnswer(${i}, ${correctIdx})">${escapeHtml(opt)}</button>`
     ).join("") + `<div class="skip-question-row skip-question-grid">${skipQuestionButtonHTML('skipHwQuizQuestion()')}</div>`;
   } else if (q.mode === "pinyin_to_char") {
-    area.innerHTML = `<div class="hw-quiz-label">请选择正确的汉字</div><div class="hw-quiz-pinyin">${q.question}</div>`;
+    area.innerHTML = `<div class="hw-quiz-label">请选择正确的汉字</div><div class="hw-quiz-pinyin">${escapeHtml(q.question)}</div>`;
     opts.style.display = "grid";
     let options = [...q.options];
     if (q._isRetry) {
@@ -7533,11 +7599,12 @@ function showHwQuizQuestion() {
     }
     const correctIdx = options.indexOf(q.answer);
     opts.innerHTML = options.map((opt, i) =>
-      `<button class="hw-quiz-opt-btn" onclick="hwQuizAnswer(${i}, ${correctIdx})">${opt}</button>`
+      `<button class="hw-quiz-opt-btn" onclick="hwQuizAnswer(${i}, ${correctIdx})">${escapeHtml(opt)}</button>`
     ).join("") + `<div class="skip-question-row skip-question-grid">${skipQuestionButtonHTML('skipHwQuizQuestion()')}</div>`;
   } else if (q.mode === "listen_to_char") {
-    area.innerHTML = `<div class="hw-quiz-label">听读音，选汉字</div>
-      <button style="font-size:64px;background:none;border:none;cursor:pointer;padding:12px" onclick="speakChar('${q.question}')">&#128264;</button>`;
+    area.innerHTML = `<div class="hw-quiz-label">${q.tts_text ? "听词语，选出词里的字" : "听读音，选汉字"}</div>
+      <button class="hw-listen-btn" style="font-size:64px;background:none;border:none;cursor:pointer;padding:12px" onclick="replayQuestionAudio()">&#128264;</button>`;
+    questionTtsText = q.tts_text || q.question;
     opts.style.display = "grid";
     let options = [...q.options];
     if (q._isRetry) {
@@ -7548,15 +7615,15 @@ function showHwQuizQuestion() {
     }
     const correctIdx = options.indexOf(q.answer);
     opts.innerHTML = options.map((opt, i) =>
-      `<button class="hw-quiz-opt-btn" onclick="hwQuizAnswer(${i}, ${correctIdx})">${opt}</button>`
+      `<button class="hw-quiz-opt-btn" onclick="hwQuizAnswer(${i}, ${correctIdx})">${escapeHtml(opt)}</button>`
     ).join("") + `<div class="skip-question-row skip-question-grid">${skipQuestionButtonHTML('skipHwQuizQuestion()')}</div>`;
     // Auto-play audio
-    setTimeout(() => speakChar(q.question), 300);
+    setTimeout(() => speakQuestion(q), 300);
   } else if (q.mode === "dictation_handwrite") {
     const hintLine = q.homophone_hint
-      ? `<div class="question-homophone-hint">提示：${q.homophone_hint}</div>`
+      ? `<div class="question-homophone-hint">提示：${escapeHtml(q.homophone_hint)}</div>`
       : '';
-    area.innerHTML = `<div class="hw-quiz-label">看拼音写字</div><div class="hw-quiz-pinyin">${q.question}</div>${hintLine}`;
+    area.innerHTML = `<div class="hw-quiz-label">看拼音写字</div><div class="hw-quiz-pinyin">${escapeHtml(q.question)}</div>${hintLine}`;
     opts.style.display = "block";
     const charCount = q.answer.length;
     const cols = charCount >= 3 ? 2 : charCount;
@@ -7953,7 +8020,7 @@ async function hwPinyinSubmitLocked(q) {
       hwQuiz.answeredCorrectly.add(qKey);
     }
     reportHwAnswer(q, { correct: true, answer: userAnswer }, hint);
-    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
+    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + escapeHtml(q.word_hint) : ''}`;
     autoSaveHwQuiz(Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     saveHwQuizProgressToServer(false, Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     advanceOrWait(nextHwQuestion, hint, feedbackDelay(q, 800));
@@ -7981,7 +8048,7 @@ async function hwPinyinSubmitLocked(q) {
   if (!(await reportHwAnswer(q, { correct: false, answer: userAnswer }, hint))) return;
   hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userAnswer)}
     ${correctAnswerFeedbackHTML(q)}
-    <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
+    <span style="color:#718096">${q.word_hint ? '<br>组词: ' + escapeHtml(q.word_hint) : ''}</span>`;
   waitForContinue(nextHwQuestion, hint, 1600);
 }
 
@@ -8006,7 +8073,7 @@ async function hwQuizAnswer(selected, correctIdx) {
       hwQuiz.answeredCorrectly.add(qKey);
     }
     reportHwAnswer(q, { correct: true, answer: chosen }, hint);
-    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
+    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + escapeHtml(q.word_hint) : ''}`;
     autoSaveHwQuiz(Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     saveHwQuizProgressToServer(false, Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     advanceOrWait(nextHwQuestion, hint, feedbackDelay(q, 800));
@@ -8034,8 +8101,8 @@ async function hwQuizAnswer(selected, correctIdx) {
   saveHwQuizProgressAfterCurrentAnswer();
   if (!(await reportHwAnswer(q, { correct: false, answer: chosen }, hint))) return;
   if (btns[correctIdx]) btns[correctIdx].classList.add("reveal");
-  hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${q.answer}</strong>
-    ${q.word_hint ? '<br>组词: ' + q.word_hint : ''}`;
+  hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${escapeHtml(q.answer)}</strong>
+    ${q.word_hint ? '<br>组词: ' + escapeHtml(q.word_hint) : ''}`;
   waitForContinue(nextHwQuestion, hint, feedbackDelay(q, 1600));
 }
 
@@ -8084,7 +8151,7 @@ async function hwHandleHwAnswer(userInput, q = currentHwQuizQuestion()) {
   saveHwQuizProgressAfterCurrentAnswer();
   if (!(await reportHwAnswer(q, { correct: false, answer: userInput }, hint))) return;
   hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userInput)}
-    <br>正确答案: <strong style="font-size:24px">${q.answer}</strong>`;
+    <br>正确答案: <strong style="font-size:24px">${escapeHtml(q.answer)}</strong>`;
   playStrokeAnimation(q.answer, hint);
   waitForContinue(nextHwQuestion, hint, 1600);
 }
@@ -8624,10 +8691,10 @@ function showHwReviewQuestion() {
   hint.innerHTML = "";
 
   if (q.mode === "pinyin_typing") {
-    const contextHint = q.context_word ? `<span style="font-size:24px;color:#718096;margin-left:8px">(${q.context_word})</span>` : '';
+    const contextHint = q.context_word ? `<span style="font-size:24px;color:#718096;margin-left:8px">(${escapeHtml(q.context_word)})</span>` : '';
     const charDisplay = q.question.length > 1
-      ? q.question.split('').map(c => `<span style="margin:0 8px">${c}</span>`).join('')
-      : q.question;
+      ? q.question.split('').map(c => `<span style="margin:0 8px">${escapeHtml(c)}</span>`).join('')
+      : escapeHtml(q.question);
     const charStyle = (q.context_word || q.is_polyphonic) ? ' style="color:#5a67d8"' : '';
     area.innerHTML = `<div class="quiz-label">请给汉字注音</div><div class="hw-quiz-char"${charStyle}>${charDisplay}${contextHint}</div>`;
     opts.style.display = "flex";
@@ -8639,7 +8706,7 @@ function showHwReviewQuestion() {
     const qChars = q.question.split("");
     const cellsHTML = qChars.map((ch, i) => `
       <div class="game-pinyin-cell">
-        <div class="game-pinyin-cell-char">${ch}</div>
+        <div class="game-pinyin-cell-char">${escapeHtml(ch)}</div>
         <div class="pinyin-fourline-box" id="hwPyBox${i}" style="width:100%;height:180px;display:${savedPyMode === 'handwrite' ? 'block' : 'none'}">
           <div class="pinyin-fourline-lines">
             <div class="pline pline-1"></div><div class="pline pline-2"></div><div class="pline pline-3"></div>
@@ -8690,7 +8757,7 @@ function showHwReviewQuestion() {
     }
   } else if (q.mode === "dictation_handwrite") {
     const hintLine = q.homophone_hint
-      ? `<div class="question-homophone-hint">提示：${q.homophone_hint}</div>`
+      ? `<div class="question-homophone-hint">提示：${escapeHtml(q.homophone_hint)}</div>`
       : '';
     const charCount = q.answer.length;
     const cols = charCount >= 3 ? 2 : charCount;
@@ -8699,7 +8766,7 @@ function showHwReviewQuestion() {
     const canvasW = cols * cellSize;
     const canvasH = rows * cellSize;
     hwQuizCellLayout = charCount > 1 ? { cellSize, cols, rows, charCount } : null;
-    area.innerHTML = `<div class="quiz-label">看拼音写词语</div><div class="hw-quiz-pinyin">${q.question}</div>${hintLine}
+    area.innerHTML = `<div class="quiz-label">看拼音写词语</div><div class="hw-quiz-pinyin">${escapeHtml(q.question)}</div>${hintLine}
       <div class="hw-canvas-wrap" style="display:flex;flex-direction:column;align-items:center">
         <div style="position:relative;width:${canvasW}px;height:${canvasH}px;border:2px solid #e2e8f0;border-radius:8px;overflow:hidden;background:#fefefe">
           <canvas id="hwQuizCanvas" width="${canvasW}" height="${canvasH}" style="width:${canvasW}px;height:${canvasH}px"></canvas>
@@ -8826,14 +8893,14 @@ async function submitHwReviewPinyinLocked(q) {
       hwReview.correctCount++;
       hwReview.answeredCorrectly.add(qKey);
     }
-    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
+    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + escapeHtml(q.word_hint) : ''}`;
     advanceOrWait(nextHwReviewQuestion, hint, feedbackDelay(q, 800));
   } else {
     q._judgedWrong = true;
     q._userAnswer = userInput;
     hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userInput)}
       ${correctAnswerFeedbackHTML(q)}
-      <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
+      <span style="color:#718096">${q.word_hint ? '<br>组词: ' + escapeHtml(q.word_hint) : ''}</span>`;
     waitForContinue(nextHwReviewQuestion, hint, 1600);
   }
 }
@@ -8853,12 +8920,12 @@ function hwReviewAnswer(selected) {
       hwReview.correctCount++;
       hwReview.answeredCorrectly.add(qKey);
     }
-    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
+    hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + escapeHtml(q.word_hint) : ''}`;
     advanceOrWait(nextHwReviewQuestion, hint, feedbackDelay(q, 800));
   } else {
     q._judgedWrong = true;
-    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${q.answer}</strong>
-      ${q.word_hint ? '<br>组词: ' + q.word_hint : ''}`;
+    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${escapeHtml(q.answer)}</strong>
+      ${q.word_hint ? '<br>组词: ' + escapeHtml(q.word_hint) : ''}`;
     waitForContinue(nextHwReviewQuestion, hint, feedbackDelay(q, 1600));
   }
 }
@@ -8922,7 +8989,7 @@ async function submitHwReviewHandwriteLocked(q) {
     q._userAnswer = userInput;
     reportHwAnswer(q, { correct: false, answer: userInput });
     hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userInput)}
-      <br>正确答案: <strong style="font-size:24px">${q.answer}</strong>`;
+      <br>正确答案: <strong style="font-size:24px">${escapeHtml(q.answer)}</strong>`;
     waitForContinue(nextHwReviewQuestion, hint, 1600);
   }
 }

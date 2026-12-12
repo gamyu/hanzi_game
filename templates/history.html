@@ -398,7 +398,7 @@
 <button class="back-btn" onclick="location.href='/'">返回主页</button>
 
 <script>
-function esc(s) { const d = document.createElement("div"); d.textContent = s; return d.innerHTML; }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c])); }
 const WRITING_MODES = new Set(["dictation_handwrite"]);
 
 function gradeShortName(grade) {
@@ -456,7 +456,7 @@ function renderWrongBook(items) {
         const tag = gradeShortName(w.grade);
         const typeClass = wrongTypeClass(w);
         const sourceLabel = w.source_label || w.source || "";
-        return `<a class="wrong-chip ${typeClass}" id="wrong-${w.id}" href="#score-${esc(date)}" title="${esc(sourceLabel)}">
+        return `<a class="wrong-chip ${typeClass}" id="wrong-${esc(w.id)}" href="#score-${esc(date)}" title="${esc(sourceLabel)}">
           <span class="wrong-word">${esc(text)}</span>
           <span class="wrong-tag">${esc(tag)}</span>
         </a>`;
@@ -501,7 +501,7 @@ async function loadScores() {
         ? `<div class="untraced-note">另有 ${untraced} 题旧记录仅能追溯数量</div>`
         : '';
       const target = wrongItems.length > 0 ? `#wrong-date-${s.date}` : '#wrongBookPanel';
-      wrongCell = `<a class="score-link wrong-jump" href="${target}">${wrongCount}题</a>${untracedHtml}`;
+      wrongCell = `<a class="score-link wrong-jump" href="${esc(target)}">${wrongCount}题</a>${untracedHtml}`;
     } else {
       wrongCell = '<span style="color:#a0aec0">-</span>';
     }

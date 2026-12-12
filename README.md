@@ -70,6 +70,7 @@ Optional environment variables:
 
 - `APP_TZ` (default `America/New_York`): the time zone that defines "today" for homework, wrong-answer review and the daily streak de-duplication. The server's own clock zone (UTC on EC2) is not used for this.
 - `TRUST_PROXY=1`: set this when the app runs behind nginx (or another proxy that sets `X-Forwarded-For`), so the per-IP rate limits see the real client address instead of `127.0.0.1`. Leave it unset when clients connect directly.
+- `TTS_CACHE_DIR` (default `<repo>/.tts_cache`, git-ignored): where generated 听音 audio is cached on disk (at most 20000 clips). The directory must be writable by the app user; if it is not, audio is still cached in memory per worker. `/api/tts` needs a logged-in child, accepts only short Chinese text (12 characters) and is rate-limited per user.
 
 ### First-time Setup
 
