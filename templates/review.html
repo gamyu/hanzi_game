@@ -590,6 +590,7 @@
   }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/hanzi-writer@3.7/dist/hanzi-writer.min.js"></script>
+<script src="{{ url_for('static', filename='js/handwriting.js') }}"></script>
 </head>
 <body>
 
@@ -790,7 +791,8 @@ function parseNumberTonePinyin(input) {
 }
 
 function parsePinyinInput(input) {
-  return String(input || "").trim().split(/\s+/).filter(Boolean).map(parseNumberTonePinyin).join(" ");
+  // Same normalisation as the main page (tone placement, ü/v, NFC).
+  return HW.pinyin.normalize(input);
 }
 
 const params = new URLSearchParams(window.location.search);
@@ -1081,11 +1083,15 @@ function drawReviewGrid(cols, rows, cellSize, charCount) {
       gridEl.appendChild(dashH);
     }
   }
+  // Shade the unused square of a 3-character (2x2) grid.
+  for (let idx = charCount; idx < cols * rows; idx++) {
+    const cell = document.createElement("div");
+    cell.style.cssText = `position:absolute;background:rgba(160,174,192,0.18);pointer-events:none;left:${(idx % cols) * cellSize}px;top:${Math.floor(idx / cols) * cellSize}px;width:${cellSize}px;height:${cellSize}px`;
+    gridEl.appendChild(cell);
+  }
 }
 
 let reviewCanvasStrokes = [];
-let reviewCurrentStroke = null;
-let reviewIsDrawing = false;
 let reviewEraserMode = false;
 let reviewRecognizedText = "";
 let reviewCellLayout = null;
@@ -1099,23 +1105,17 @@ function reviewExpectedHanziLength(answer, fallback = 1) {
 }
 
 function reviewHandwritingCandidatesFromData(data) {
-  try {
-    if (data[0] !== "SUCCESS") return [];
-    return (data[1][0][1] || [])
-      .map(s => String(s || "").trim().replace(/\s+/g, ""))
-      .filter(Boolean);
-  } catch(e) {
-    return [];
-  }
+  // Traditional/variant forms fold to simplified (same as the main page).
+  return HW.rawCandidates(data)
+    .map(s => HW.toSimplified(String(s || "").trim().replace(/\s+/g, "")))
+    .filter(Boolean);
 }
 
+// Never depends on the expected answer: a confusable character at rank 1
+// is not accepted (HW-3).
 function pickReviewHandwritingCandidate(data, expectedLength, expectedText = "") {
+  void expectedText;
   const candidates = reviewHandwritingCandidatesFromData(data);
-  const expected = String(expectedText || "").trim().replace(/\s+/g, "");
-  if (expected) {
-    const exactIndex = candidates.findIndex(c => c === expected);
-    if (exactIndex >= 0 && exactIndex <= 1) return expected;
-  }
   if (expectedLength > 0) {
     const sameLength = candidates.find(c => reviewHanziTextLength(c) === expectedLength);
     if (sameLength) return sameLength;
@@ -1134,106 +1134,28 @@ function reviewHandwritingLengthMismatchMessage(data, expectedLength) {
 
 function initReviewCanvas() {
   reviewCanvasStrokes = [];
-  reviewCurrentStroke = null;
-  reviewIsDrawing = false;
   reviewEraserMode = false;
   reviewRecognizedText = "";
   const canvas = document.getElementById("reviewCanvas");
   if (!canvas) return;
-  const ctx = canvas.getContext("2d");
-  ctx.lineWidth = 5;
-  ctx.lineCap = "round";
-  ctx.lineJoin = "round";
-  ctx.strokeStyle = "#2d3748";
-
-  function getPos(e) {
-    const rect = canvas.getBoundingClientRect();
-    const t = e.touches ? e.touches[0] : e;
-    return [t.clientX - rect.left, t.clientY - rect.top];
-  }
-
-  function startStroke(e) {
-    e.preventDefault();
-    reviewIsDrawing = true;
-    const [x, y] = getPos(e);
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    if (reviewEraserMode) {
-      ctx.globalCompositeOperation = "destination-out";
-      ctx.lineWidth = 22;
-      reviewCurrentStroke = null;
-    } else {
-      ctx.globalCompositeOperation = "source-over";
-      ctx.lineWidth = 5;
-      reviewCurrentStroke = [[x], [y], [Date.now()]];
-    }
-  }
-
-  function moveStroke(e) {
-    if (!reviewIsDrawing) return;
-    e.preventDefault();
-    const [x, y] = getPos(e);
-    if (reviewEraserMode) eraseReviewStrokesAt(x, y, 12);
-    if (reviewCurrentStroke) {
-      reviewCurrentStroke[0].push(x);
-      reviewCurrentStroke[1].push(y);
-      reviewCurrentStroke[2].push(Date.now());
-    }
-    ctx.lineTo(x, y);
-    ctx.stroke();
-  }
-
-  function endStroke(e) {
-    if (!reviewIsDrawing) return;
-    e.preventDefault();
-    reviewIsDrawing = false;
-    ctx.globalCompositeOperation = "source-over";
-    if (reviewEraserMode) {
-      const [x, y] = getPos(e);
-      eraseReviewStrokesAt(x, y, 12);
-    }
-    const changed = reviewEraserMode || (reviewCurrentStroke && reviewCurrentStroke[0].length > 0);
-    if (reviewCurrentStroke && reviewCurrentStroke[0].length > 0) {
-      reviewCanvasStrokes.push(reviewCurrentStroke);
-    }
-    if (changed) {
+  HW.attachInkPad(canvas, {
+    lineWidth: 5,
+    getStrokes: () => reviewCanvasStrokes,
+    isEraser: () => reviewEraserMode,
+    onChange: () => {
       reviewRecognizedText = "";
       const recEl = document.getElementById("reviewRecognized");
       if (recEl) recEl.textContent = "";
-    }
-    reviewCurrentStroke = null;
-  }
-
-  canvas.addEventListener("mousedown", startStroke);
-  canvas.addEventListener("mousemove", moveStroke);
-  canvas.addEventListener("mouseup", endStroke);
-  canvas.addEventListener("mouseleave", endStroke);
-  canvas.addEventListener("touchstart", startStroke);
-  canvas.addEventListener("touchmove", moveStroke);
-  canvas.addEventListener("touchend", endStroke);
-  canvas.addEventListener("touchcancel", endStroke);
-}
-
-function eraseReviewStrokesAt(ex, ey, radius) {
-  for (let i = reviewCanvasStrokes.length - 1; i >= 0; i--) {
-    const s = reviewCanvasStrokes[i];
-    for (let j = 0; j < s[0].length; j++) {
-      const dx = s[0][j] - ex;
-      const dy = s[1][j] - ey;
-      if (dx * dx + dy * dy <= radius * radius) {
-        reviewCanvasStrokes.splice(i, 1);
-        break;
-      }
-    }
-  }
+    },
+  });
 }
 
 function clearReviewCanvas() {
   const canvas = document.getElementById("reviewCanvas");
   if (!canvas) return;
-  canvas.getContext("2d").clearRect(0, 0, canvas.width, canvas.height);
   reviewCanvasStrokes = [];
   reviewRecognizedText = "";
+  HW.clearCanvas(canvas);
   document.getElementById("reviewRecognized").textContent = "";
 }
 
@@ -1327,50 +1249,59 @@ function reviewStructureMismatchMessage(expected, user) {
 }
 function splitReviewStrokesByCells(strokes, layout) {
   const { cellSize, cols, charCount } = layout;
+  const rows = layout.rows || Math.ceil(charCount / cols);
   const cellStrokes = Array.from({ length: charCount }, () => []);
   for (const s of strokes) {
+    if (!s || !s[0] || !s[0].length) continue;
     const avgX = s[0].reduce((a, b) => a + b, 0) / s[0].length;
     const avgY = s[1].reduce((a, b) => a + b, 0) / s[1].length;
-    const col = Math.min(Math.floor(avgX / cellSize), cols - 1);
-    const row = Math.floor(avgY / cellSize);
-    const cellIdx = row * cols + col;
-    if (cellIdx >= 0 && cellIdx < charCount) {
-      const offsetX = col * cellSize;
-      const offsetY = row * cellSize;
-      cellStrokes[cellIdx].push([
-        s[0].map(x => x - offsetX),
-        s[1].map(y => y - offsetY),
-        s[2],
-      ]);
+    let col = Math.max(0, Math.min(Math.floor(avgX / cellSize), cols - 1));
+    let row = Math.max(0, Math.min(Math.floor(avgY / cellSize), rows - 1));
+    if (row * cols + col >= charCount) {
+      // Ink in the unused square goes to the nearest real cell.
+      let best = 0, bestD = Infinity;
+      for (let i = 0; i < charCount; i++) {
+        const cx = (i % cols + 0.5) * cellSize, cy = (Math.floor(i / cols) + 0.5) * cellSize;
+        const d = (cx - avgX) ** 2 + (cy - avgY) ** 2;
+        if (d < bestD) { bestD = d; best = i; }
+      }
+      col = best % cols;
+      row = Math.floor(best / cols);
     }
+    const cellIdx = row * cols + col;
+    const offsetX = col * cellSize;
+    const offsetY = row * cellSize;
+    cellStrokes[cellIdx].push([
+      s[0].map(x => x - offsetX),
+      s[1].map(y => y - offsetY),
+      s[2],
+    ]);
   }
   return cellStrokes;
 }
 
 async function fetchReviewHandwritingCandidate(strokes, width, height, expectedLength, expectedText = "") {
-  const res = await fetch("/api/handwriting", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ strokes, width, height }),
-  });
-  const data = await res.json();
+  const r = await HW.fetchInk(strokes, width, height);
+  if (r.error) return { text: "", mismatch: "", error: r.error };
   return {
-    text: pickReviewHandwritingCandidate(data, expectedLength, expectedText),
-    mismatch: reviewHandwritingLengthMismatchMessage(data, expectedLength),
+    text: pickReviewHandwritingCandidate(r.data, expectedLength, expectedText),
+    mismatch: reviewHandwritingLengthMismatchMessage(r.data, expectedLength),
+    error: "",
   };
 }
 
 async function recognizeReviewCanvasText(strokes, layout, answer, canvas) {
   const expectedTotal = reviewExpectedHanziLength(answer);
   if (layout && layout.charCount > 1) {
-    const expectedChars = Array.from(String(answer || ""));
     const cellStrokes = splitReviewStrokesByCells(strokes, layout);
     const results = await Promise.all(cellStrokes.map(async (cell, idx) => {
       if (idx >= expectedTotal) return { text: "", mismatch: "" };
       if (cell.length === 0) return { text: "?", mismatch: "" };
-      const r = await fetchReviewHandwritingCandidate(cell, layout.cellSize, layout.cellSize, 1, expectedChars[idx] || "");
-      return { text: r.text || "?", mismatch: r.mismatch };
+      const r = await fetchReviewHandwritingCandidate(cell, layout.cellSize, layout.cellSize, 1);
+      return { text: r.text || "?", mismatch: r.mismatch, error: r.error };
     }));
+    const failed = results.find(r => r.error);
+    if (failed) return { text: "", message: failed.error };
     const badIndex = results.findIndex(r => r.text === "?");
     if (badIndex >= 0) {
       return {
@@ -1390,7 +1321,9 @@ async function recognizeReviewCanvasText(strokes, layout, answer, canvas) {
     return { text: combined, message: "" };
   }
 
-  const r = await fetchReviewHandwritingCandidate(strokes, canvas.width, canvas.height, expectedTotal, answer);
+  const size = HW.canvasSize(canvas);
+  const r = await fetchReviewHandwritingCandidate(strokes, size.width, size.height, expectedTotal);
+  if (r.error) return { text: "", message: r.error };
   if (r.text) return { text: r.text, message: "" };
   return { text: "", message: r.mismatch || "未能识别，请清除后重写" };
 }
@@ -1458,7 +1391,7 @@ async function validateReviewStrokeCompleteness(strokes, layout, answer) {
     const charData = await getReviewCharData(chars[i]);
     if (!charData || !charData.medians) continue;
     const msg = reviewCompletenessMessage(charData, userStrokes);
-    if (msg) return chars.length > 1 ? `第${i + 1}个字(${chars[i]}): ${msg}` : msg;
+    if (msg) return chars.length > 1 ? `第${i + 1}个字: ${msg}` : msg;
   }
   return null;
 }
@@ -1476,43 +1409,34 @@ async function validateReviewStrokeStructure(strokes, layout, answer) {
     const user = reviewNormalizedUserStructurePoints(userStrokes);
     if (!expected || !user) continue;
     const msg = reviewStructureMismatchMessage(expected, user);
-    if (msg) return chars.length > 1 ? `第${i + 1}个字(${chars[i]}): ${msg}` : msg;
+    if (msg) return chars.length > 1 ? `第${i + 1}个字: ${msg}` : msg;
   }
   return null;
 }
 
-async function recognizeReviewCanvas() {
+// 识别 shows only what was recognised (checks run at submit, so the
+// preview never hints whether it matches); stale results are dropped.
+function recognizeReviewCanvas() {
   const canvas = document.getElementById("reviewCanvas");
   const recEl = document.getElementById("reviewRecognized");
-  if (!canvas || reviewCanvasStrokes.length === 0) return;
-  recEl.textContent = "识别中...";
-  try {
-    const answer = document.getElementById("quizBox")._answer;
-    const recognized = await recognizeReviewCanvasText(reviewCanvasStrokes, reviewCellLayout, answer, canvas);
-    if (!recognized.text) {
-      reviewRecognizedText = "";
-      recEl.textContent = recognized.message;
-      return;
-    }
-    if (recognized.text === answer) {
-      const completenessErr = await validateReviewStrokeCompleteness(reviewCanvasStrokes, reviewCellLayout, answer);
-      if (completenessErr) {
+  if (!canvas || reviewCanvasStrokes.length === 0) return Promise.resolve();
+  return HW.runRecognition([canvas], async (isStale) => {
+    recEl.textContent = "识别中...";
+    try {
+      const answer = document.getElementById("quizBox")._answer;
+      const recognized = await recognizeReviewCanvasText(reviewCanvasStrokes, reviewCellLayout, answer, canvas);
+      if (isStale()) return;
+      if (!recognized.text) {
         reviewRecognizedText = "";
-        recEl.textContent = completenessErr;
+        recEl.textContent = recognized.message;
         return;
       }
-      const structureErr = await validateReviewStrokeStructure(reviewCanvasStrokes, reviewCellLayout, answer);
-      if (structureErr) {
-        reviewRecognizedText = "";
-        recEl.textContent = structureErr;
-        return;
-      }
+      reviewRecognizedText = recognized.text;
+      recEl.textContent = `识别结果: ${recognized.text}`;
+    } catch(e) {
+      if (!isStale()) recEl.textContent = "识别失败，请重试";
     }
-    reviewRecognizedText = recognized.text;
-    recEl.textContent = `识别结果: ${recognized.text}`;
-  } catch(e) {
-    recEl.textContent = "识别失败，请重试";
-  }
+  });
 }
 
 let reviewHandwritingBusy = false;
@@ -1537,9 +1461,14 @@ async function checkReviewHandwritingLocked(btn) {
     await recognizeReviewCanvas();
   }
   if (!reviewRecognizedText) {
-    document.getElementById("reviewRecognized").textContent = reviewCanvasStrokes.length > 0
-      ? "已经检测到书写，但暂时没有识别出汉字。请写工整一些后再点确认。"
-      : "请先写字";
+    const recEl = document.getElementById("reviewRecognized");
+    const shown = recEl.textContent || "";
+    // Keep a specific recognition message (which cell failed, login expired…).
+    if (!shown || shown === "识别中..." || shown.startsWith("识别结果")) {
+      recEl.textContent = reviewCanvasStrokes.length > 0
+        ? "已经检测到书写，但暂时没有识别出汉字。请写工整一些后再点确认。"
+        : "请先写字";
+    }
     return;
   }
   if (reviewRecognizedText === answer) {
@@ -1585,8 +1514,10 @@ async function checkPinyinTyping(btn) {
   btn.disabled = true;
   input.disabled = true;
 
-  reportReviewAttempt(q, normalizePinyin(userAnswer) === normalizePinyin(answer), userAnswer);
-  if (normalizePinyin(userAnswer) === normalizePinyin(answer)) {
+  // Same rule as the main page and the server (一/不 tone sandhi accepted).
+  const isCorrect = HW.pinyin.answersMatch(userAnswer, answer, q);
+  reportReviewAttempt(q, isCorrect, userAnswer);
+  if (isCorrect) {
     reviewCorrect++;
     hint.innerHTML = `<div class="dictation-result correct">${answer} ✓</div>${q.word_hint ? `<div>组词: ${esc(q.word_hint)}</div>` : ""}`;
     await markReviewed(item);
