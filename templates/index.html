@@ -1870,8 +1870,98 @@ let CSRF_TOKEN = "{{ csrf_token() }}";
     if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
       opts.headers = Object.assign({}, opts.headers, {"X-CSRF-Token": CSRF_TOKEN});
     }
-    return _origFetch.call(this, url, opts);
+    const urlText = typeof url === "string" ? url : String((url && url.url) || "");
+    return _origFetch.call(this, url, opts).then(res => {
+      if (urlText.startsWith("/api/")) handleGlobalApiResponse(urlText, res);
+      return res;
+    }, err => {
+      if (urlText.startsWith("/api/") && !opts.keepalive) showNetworkToast();
+      throw err;
+    });
   };
+}
+
+// --- Global API error handling (FE-13) ---
+let lastNetworkToastAt = 0;
+function showToast(text, options = {}) {
+  const el = document.createElement("div");
+  el.className = "app-toast";
+  el.style.cssText = "position:fixed;left:50%;top:16px;transform:translateX(-50%);z-index:12000;max-width:90%;padding:10px 16px;border-radius:12px;box-shadow:0 6px 24px rgba(0,0,0,0.18);font-size:14px;font-weight:700;line-height:1.4;text-align:center;"
+    + (options.kind === "error" ? "background:#fff5f5;color:#9b2c2c;border:1px solid #feb2b2" : options.kind === "warn" ? "background:#fffaf0;color:#975a16;border:1px solid #fbd38d" : "background:#f0fff4;color:#276749;border:1px solid #9ae6b4");
+  el.textContent = text;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), options.duration || 2600);
+  return el;
+}
+function showNetworkToast(text) {
+  const now = Date.now();
+  if (now - lastNetworkToastAt < 5000) return;
+  lastNetworkToastAt = now;
+  showToast(text || "网络中断，连上网络后继续", { kind: "warn", duration: 3200 });
+}
+function handleGlobalApiResponse(urlText, res) {
+  if (res.status >= 500) {
+    showNetworkToast("服务器暂时无法响应，请稍后重试");
+    return;
+  }
+  if (res.status === 401 && state.user && !/^\/api\/(login|register|me|recognition\/correct|parent\/|user\/change_password|user\/send_reset_code)/.test(urlText)) {
+    res.clone().json().then(data => {
+      if (data && (data.error === "未登录" || String(data.error || "").includes("重新登录"))) handleSessionExpired();
+    }).catch(() => {});
+    return;
+  }
+  if (res.status === 403 && /^\/api\/admin\//.test(urlText) && !/^\/api\/admin\/(login|check)/.test(urlText) && state.isAdmin) {
+    handleAdminExpired();
+  }
+}
+function handleSessionExpired() {
+  if (state.sessionExpired) return;
+  state.sessionExpired = true;
+  showAuthModal("登录已过期，请重新登录");
+}
+function handleAdminExpired() {
+  state.isAdmin = false;
+  renderUserBar();
+  ["adminModal", "adminUserDetailModal"].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.add("hidden");
+  });
+  showAdminLogin("管理员登录已过期，请重新输入管理员密码");
+}
+
+// Masked password dialog (replaces prompt(); used for admin / parent passwords).
+function askPasswordModal({ title = "请输入密码", message = "", placeholder = "密码", confirmLabel = "确定", error = "" } = {}) {
+  return new Promise(resolve => {
+    const overlay = document.createElement("div");
+    overlay.className = "hw-exit-overlay";
+    overlay.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:11000;display:flex;align-items:center;justify-content:center;padding:18px";
+    const box = document.createElement("div");
+    box.style.cssText = "background:#fff;border-radius:16px;padding:22px;max-width:360px;width:100%;text-align:left;box-shadow:0 10px 40px rgba(0,0,0,0.28);line-height:1.45";
+    box.innerHTML = `
+      <div style="font-size:18px;font-weight:800;color:#2d3748;margin-bottom:8px">${escapeHtml(title)}</div>
+      ${message ? `<div style="font-size:14px;color:#4a5568;margin-bottom:12px">${escapeHtml(message)}</div>` : ""}
+      <input type="password" autocomplete="off" style="width:100%;box-sizing:border-box;padding:10px;border:1px solid #cbd5e0;border-radius:10px;font-size:16px" placeholder="${escapeHtml(placeholder)}">
+      <div class="pw-modal-error" style="color:#e53e3e;font-size:13px;min-height:18px;margin-top:6px">${escapeHtml(error)}</div>
+      <div style="display:flex;gap:10px;margin-top:8px">
+        <button type="button" data-act="ok" style="flex:1;padding:10px;border:none;border-radius:10px;background:#667eea;color:#fff;font-size:15px;font-weight:700;cursor:pointer">${escapeHtml(confirmLabel)}</button>
+        <button type="button" data-act="cancel" style="flex:1;padding:10px;border:none;border-radius:10px;background:#e2e8f0;color:#4a5568;font-size:15px;font-weight:700;cursor:pointer">取消</button>
+      </div>`;
+    overlay.appendChild(box);
+    document.body.appendChild(overlay);
+    const input = box.querySelector("input");
+    const close = value => {
+      if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      resolve(value);
+    };
+    box.querySelector('[data-act="ok"]').onclick = () => close(input.value || null);
+    box.querySelector('[data-act="cancel"]').onclick = () => close(null);
+    input.addEventListener("keydown", e => {
+      if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); if (!e.repeat) close(input.value || null); }
+      else if (e.key === "Escape") { e.preventDefault(); close(null); }
+    });
+    overlay.onclick = e => { if (e.target === overlay) close(null); };
+    setTimeout(() => input.focus(), 30);
+  });
 }
 const MODES = [
   { id: "char_to_pinyin", label: "看字选拼音" },
@@ -1889,9 +1979,6 @@ function setAutoNext(on) {
   localStorage.setItem('autoNextQuestion', on ? 'true' : 'false');
   syncAutoNextToggles();
 }
-function toggleAutoNext() {
-  setAutoNext(!isAutoNext());
-}
 function syncAutoNextToggles() {
   const on = isAutoNext();
   document.querySelectorAll('.auto-next-toggle').forEach(el => {
@@ -1904,11 +1991,18 @@ function isGameViewVisible() {
   return !!gameView && gameView.style.display !== "none";
 }
 
+// 看字读音 is practice-only until the server ASR endpoint settles it.
+function isPracticeOnlyMode(mode) {
+  return mode === "read_aloud";
+}
+
 function isGameQuestionPending() {
   return isGameViewVisible()
     && !!state.currentQ
     && state.answering
-    && !state.currentQuestionAttempted;
+    && !state.currentQuestionAttempted
+    && !!state.currentQ.attempt_id
+    && !isPracticeOnlyMode(state.currentQ.mode);
 }
 
 function streakTypeForMode(mode) {
@@ -1917,21 +2011,6 @@ function streakTypeForMode(mode) {
 
 function currentGameStreakType() {
   return streakTypeForMode(state.mode);
-}
-
-function unansweredCountForType(type) {
-  const count = state.unansweredByType?.[type] || 0;
-  return Number.isFinite(count) ? count : 0;
-}
-
-function syncUnansweredGrace(data, type) {
-  if (!data || !type) return;
-  if (Number.isFinite(data.unanswered_count)) {
-    state.unansweredByType[type] = data.unanswered_count;
-  }
-  if (Number.isFinite(data.unanswered_limit)) {
-    state.unansweredGraceLimit = data.unanswered_limit;
-  }
 }
 
 function unansweredQuestionWarningText() {
@@ -1947,6 +2026,7 @@ function unansweredQuestionWarningText() {
 }
 
 function showUnansweredQuestionDialog() {
+  pauseAutoAdvance();
   return new Promise(resolve => {
     const text = unansweredQuestionWarningText();
     const overlay = document.createElement("div");
@@ -1981,6 +2061,8 @@ function showUnansweredQuestionDialog() {
 }
 
 async function confirmLeavingGameQuestion() {
+  // A pending auto-next must not render a new question behind a modal/other view.
+  pauseAutoAdvance();
   if (!isGameQuestionPending()) return true;
   const choice = await showUnansweredQuestionDialog();
   if (choice !== "leave") return false;
@@ -2002,20 +2084,63 @@ async function openReviewNav(event) {
   return false;
 }
 
-function advanceOrWait(nextFn, hintEl, delay, options = {}) {
-  if (isAutoNext() && !options.forceWait) {
-    setTimeout(nextFn, delay || 800);
+// Single auto-advance controller (FE-05): at most one pending auto-next timer.
+// pauseAutoAdvance() turns a pending timer into a 继续 button, so leaving,
+// opening a dialog or switching views never renders a question behind it.
+let pendingAdvance = null;
+const CONTINUE_MIN_DISPLAY_MS = 1000;
+
+function appendContinueButton(nextFn, hintEl, minDisplayMs = 0) {
+  const btn = document.createElement("button");
+  btn.textContent = "继续"; btn.className = "ok-btn";
+  btn.style.cssText = "margin-top:8px";
+  btn.onclick = () => {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    nextFn();
+  };
+  const targetHint = hintEl || document.getElementById("hintArea") || document.getElementById("hwQuizHint");
+  if (targetHint) targetHint.appendChild(btn);
+  if (minDisplayMs > 0) {
+    // Keep a held/repeated Enter from skipping the pause after a wrong answer (FE-18).
+    btn.disabled = true;
+    setTimeout(() => {
+      btn.disabled = false;
+      if (btn.isConnected) btn.focus();
+    }, minDisplayMs);
   } else {
-    const btn = document.createElement("button");
-    btn.textContent = "继续"; btn.className = "ok-btn";
-    btn.style.cssText = "margin-top:8px";
-    btn.onclick = () => {
-      btn.disabled = true;
+    setTimeout(() => { if (btn.isConnected) btn.focus(); }, 0);
+  }
+  return btn;
+}
+
+function pauseAutoAdvance() {
+  if (!pendingAdvance) return;
+  const { timer, nextFn, hintEl } = pendingAdvance;
+  clearTimeout(timer);
+  pendingAdvance = null;
+  if (hintEl && hintEl.isConnected) appendContinueButton(nextFn, hintEl);
+}
+
+function cancelAutoAdvance() {
+  if (!pendingAdvance) return;
+  clearTimeout(pendingAdvance.timer);
+  pendingAdvance = null;
+}
+
+function advanceOrWait(nextFn, hintEl, delay, options = {}) {
+  cancelAutoAdvance();
+  const targetHint = hintEl || document.getElementById("hintArea") || document.getElementById("hwQuizHint");
+  if (isAutoNext() && !options.forceWait) {
+    const entry = { nextFn, hintEl: targetHint, timer: null };
+    entry.timer = setTimeout(() => {
+      if (pendingAdvance !== entry) return;
+      pendingAdvance = null;
       nextFn();
-    };
-    const targetHint = hintEl || document.getElementById("hintArea") || document.getElementById("hwQuizHint");
-    if (targetHint) targetHint.appendChild(btn);
-    setTimeout(() => btn.focus(), 0);
+    }, delay || 800);
+    pendingAdvance = entry;
+  } else {
+    appendContinueButton(nextFn, targetHint, options.forceWait ? CONTINUE_MIN_DISPLAY_MS : 0);
   }
 }
 
@@ -2079,12 +2204,9 @@ let state = {
   authTab: "login",
   coins: 0,
   gameMinutes: 0,
-  unansweredByType: { recognition: 0, writing: 0 },
-  unansweredGraceLimit: 0,
   isAdmin: false,
+  sessionExpired: false,
   seenQuestions: new Set(),
-  retryQueue: [],
-  retryCount: 0,
   gameModePickerActive: false,
   coinEligible: true,
   coinEligibilityMessage: "",
@@ -2153,67 +2275,313 @@ let COIN_MILESTONES = {
   ],
 };
 
-function reportStreak(correct) {
-  if (!state.user) return;
-  const streakType = currentGameStreakType();
-  fetch("/api/streak", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ correct, mode: state.mode, grade: state.grade, source: "game" }),
-  }).then(r => r.json()).then(data => {
-    syncUnansweredGrace(data, streakType);
-    applyCoinEligibilityFromResponse(data);
-    if (Number.isFinite(data.streak)) {
-      state.combo = data.streak;
-      if (state.combo > state.comboMax) state.comboMax = state.combo;
-      updateScoreboard();
-    } else {
-      updateStreakBar();
-    }
-    if (data.coins_earned > 0) {
-      state.coins = data.coins;
-      document.getElementById("coinsBox").textContent = `金币: ${state.coins}`;
-      showCoinNotification(data.coins_earned, data.streak);
-      spawnConfetti();
-      spawnStarBurst();
-    }
-  }).catch(() => {});
+// --- Streak reports: server-issued attempts + persistent outbox (S1/S7/FE-11) ---
+// Every counted question carries attempt_id. Reports go through a per-user
+// localStorage outbox, are delivered in order and retried until the server
+// acknowledges them. The UI streak/coins only ever come from server replies.
+const STREAK_OUTBOX_PREFIX = "hanzi_streak_outbox:";
+let outboxFlushPromise = null;
+let outboxRetryTimer = null;
+let outboxRetryDelay = 2000;
+let outboxLastFailure = null;
+let outboxSignalResolvers = [];
+const outboxResults = new Map();
+
+function outboxStorageKey() {
+  return state.user ? STREAK_OUTBOX_PREFIX + state.user : "";
 }
 
-async function reportUnansweredGameQuestion() {
-  if (!state.user || !state.answering || !state.currentQ || state.currentQuestionAttempted) return false;
-  const mode = state.mode;
-  const grade = state.grade;
-  const streakType = streakTypeForMode(mode);
-  state.currentQuestionAttempted = true;
-  state.answering = false;
-  const hint = document.getElementById("hintArea");
-  if (hint && isGameViewVisible()) {
-    hint.innerHTML = `<span style="color:#718096;font-weight:700">正在记录未答离开...</span>`;
-  }
+const outboxMemory = {};  // fallback when localStorage is unavailable
+
+function readOutbox() {
+  const key = outboxStorageKey();
+  if (!key) return [];
   try {
-    const res = await fetch("/api/streak", {
+    const raw = localStorage.getItem(key);
+    if (raw !== null || !(key in outboxMemory)) {
+      const list = JSON.parse(raw || "[]");
+      return Array.isArray(list) ? list.filter(e => e && e.attempt_id) : [];
+    }
+  } catch (e) {}
+  return (outboxMemory[key] || []).slice();
+}
+
+function writeOutbox(list) {
+  const key = outboxStorageKey();
+  if (!key) return;
+  outboxMemory[key] = list.slice();
+  try {
+    if (list.length) localStorage.setItem(key, JSON.stringify(list));
+    else localStorage.removeItem(key);
+  } catch (e) {}
+}
+
+function isAttemptInOutbox(attemptId) {
+  return readOutbox().some(e => String(e.attempt_id) === String(attemptId));
+}
+
+function enqueueOutbox(entry) {
+  const list = readOutbox();
+  // One report per attempt: the first answer is the one that counts.
+  if (list.some(e => String(e.attempt_id) === String(entry.attempt_id))) return;
+  list.push(Object.assign({ queued_at: Date.now() }, entry));
+  writeOutbox(list);
+}
+
+function removeOutboxEntry(attemptId) {
+  writeOutbox(readOutbox().filter(e => String(e.attempt_id) !== String(attemptId)));
+}
+
+function signalOutbox() {
+  const resolvers = outboxSignalResolvers;
+  outboxSignalResolvers = [];
+  resolvers.forEach(r => r());
+}
+
+function waitForOutboxSignal() {
+  return new Promise(resolve => outboxSignalResolvers.push(resolve));
+}
+
+function streakReportBody(entry) {
+  const body = { attempt_id: entry.attempt_id, correct: entry.correct === true, answer: entry.answer || "" };
+  if (entry.unanswered) body.unanswered = true;
+  if (entry.skipped) body.skipped = true;
+  return body;
+}
+
+async function sendStreakEntry(entry, keepalive = false) {
+  let res;
+  try {
+    res = await fetch("/api/streak", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ correct: false, unanswered: true, mode, grade, source: "game" }),
-      keepalive: true,
+      keepalive: keepalive === true,
+      body: JSON.stringify(streakReportBody(entry)),
     });
-    const data = await res.json();
-    if (mode !== state.mode || grade !== state.grade) return;
-    syncUnansweredGrace(data, streakType);
-    applyCoinEligibilityFromResponse(data, grade);
-    if (Number.isFinite(data.streak)) {
-      state.combo = data.streak;
-      state.comboMax = Math.max(state.comboMax, state.combo);
-      updateScoreboard();
+  } catch (e) {
+    return { ok: false, kind: "network" };
+  }
+  if (res.status === 401) return { ok: false, kind: "auth" };
+  if (res.status === 429) return { ok: false, kind: "rate" };
+  if (res.status >= 500) return { ok: false, kind: "server" };
+  let data = null;
+  try {
+    data = await res.json();
+  } catch (e) {
+    return { ok: false, kind: "server" };
+  }
+  // Any other client error cannot succeed on retry: drop it instead of blocking.
+  if (!res.ok) return { ok: true, data: Object.assign({ dropped: true }, data || {}) };
+  return { ok: true, data };
+}
+
+function scheduleOutboxRetry(kind) {
+  if (kind === "auth") {
+    handleSessionExpired();
+    return;
+  }
+  if (outboxRetryTimer) return;
+  const delay = kind === "rate" ? Math.max(outboxRetryDelay, 15000) : outboxRetryDelay;
+  outboxRetryDelay = Math.min(outboxRetryDelay * 2, 30000);
+  outboxRetryTimer = setTimeout(() => {
+    outboxRetryTimer = null;
+    flushStreakOutbox();
+    signalOutbox();
+  }, delay);
+}
+
+function retryOutboxNow() {
+  outboxRetryDelay = 2000;
+  if (outboxRetryTimer) {
+    clearTimeout(outboxRetryTimer);
+    outboxRetryTimer = null;
+  }
+  signalOutbox();
+  flushStreakOutbox();
+}
+
+function flushStreakOutbox(options = {}) {
+  if (outboxFlushPromise) return outboxFlushPromise;
+  outboxFlushPromise = (async () => {
+    let failure = null;
+    while (state.user) {
+      const list = readOutbox();
+      if (!list.length) break;
+      const entry = list[0];
+      const r = await sendStreakEntry(entry, options.keepalive);
+      if (!r.ok) {
+        failure = r.kind;
+        break;
+      }
+      removeOutboxEntry(entry.attempt_id);
+      outboxResults.set(String(entry.attempt_id), r.data);
+      while (outboxResults.size > 50) outboxResults.delete(outboxResults.keys().next().value);
+      applyStreakResponse(r.data);
     }
-    if (hint && isGameViewVisible()) {
-      hint.innerHTML = `<span class="wrong-text">当前题已按未答处理，当前金币连击记录已丢失。</span>`;
+    outboxLastFailure = failure;
+    if (failure) scheduleOutboxRetry(failure);
+    else outboxRetryDelay = 2000;
+    return { failure, pending: readOutbox().length };
+  })().finally(() => {
+    outboxFlushPromise = null;
+    signalOutbox();
+  });
+  return outboxFlushPromise;
+}
+
+function outboxWaitMessage(kind) {
+  if (kind === "auth") return "登录已过期，请重新登录后继续";
+  if (kind === "rate") return "答题太快啦，休息一下，稍后自动继续";
+  return "网络中断，连上网络后继续";
+}
+
+function showOutboxWaitUI(el, kind) {
+  if (!el || !el.isConnected) return;
+  let box = el.querySelector(":scope > .outbox-wait");
+  if (!box) {
+    box = document.createElement("div");
+    box.className = "outbox-wait";
+    box.style.cssText = "margin-top:8px;color:#975a16;font-weight:700";
+    el.appendChild(box);
+  }
+  box.innerHTML = `<div>${escapeHtml(outboxWaitMessage(kind))}</div>`;
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "canvas-btn";
+  btn.style.cssText = "margin-top:6px";
+  btn.textContent = kind === "auth" ? "重新登录" : "重试";
+  btn.onclick = () => {
+    if (kind === "auth") showAuthModal("登录已过期，请重新登录");
+    else retryOutboxNow();
+  };
+  box.appendChild(btn);
+}
+
+function clearOutboxWaitUI(el) {
+  if (!el) return;
+  el.querySelectorAll(":scope > .outbox-wait").forEach(n => n.remove());
+}
+
+// Report one answer for question q. payload: {correct, answer, unanswered?, skipped?}.
+// Returns the server reply, {skipped: true} when there is nothing to report,
+// or null when not acknowledged yet (it stays in the outbox) / abandoned.
+// With waitForAck the promise keeps retrying (showing a notice in statusEl)
+// until the server acknowledges or isCurrent() turns false.
+async function deliverAttemptReport(q, payload, options = {}) {
+  if (!state.user || !q || !q.attempt_id) return { skipped: true };
+  const id = String(q.attempt_id);
+  enqueueOutbox(Object.assign({ attempt_id: q.attempt_id }, payload));
+  q._reported = true;
+  const isCurrent = options.isCurrent || (() => true);
+  while (true) {
+    const r = await flushStreakOutbox();
+    if (outboxResults.has(id)) {
+      const data = outboxResults.get(id);
+      outboxResults.delete(id);
+      clearOutboxWaitUI(options.statusEl);
+      if (data && data.attempt_status) q.attempt_status = data.attempt_status;
+      return data;
     }
-  } catch(e) {
-    if (hint && isGameViewVisible()) {
-      hint.innerHTML = `<span style="color:#d69e2e;font-weight:700">未答离开记录暂时没有保存，请稍后确认网络。</span>`;
+    if (!isAttemptInOutbox(id)) return null;
+    if (!r.failure) continue;  // queued after that flush finished: flush again
+    if (!options.waitForAck || !isCurrent()) return null;
+    showOutboxWaitUI(options.statusEl, r.failure);
+    await waitForOutboxSignal();
+    if (!isCurrent()) return null;
+  }
+}
+
+// Before showing a new counted question every earlier report must be delivered.
+async function ensureOutboxDelivered(statusEl, isCurrent = () => true) {
+  while (state.user && readOutbox().length) {
+    const r = await flushStreakOutbox();
+    if (!r.failure) continue;
+    if (!isCurrent()) return false;
+    showOutboxWaitUI(statusEl, r.failure);
+    await waitForOutboxSignal();
+    if (!isCurrent()) return false;
+  }
+  clearOutboxWaitUI(statusEl);
+  return true;
+}
+
+// Page is going away: best-effort keepalive send; the outbox keeps it for next load.
+function sendAttemptReportKeepalive(q, payload) {
+  if (!state.user || !q || !q.attempt_id) return;
+  const entry = Object.assign({ attempt_id: q.attempt_id }, payload);
+  enqueueOutbox(entry);
+  q._reported = true;
+  sendStreakEntry(entry, true).catch(() => {});
+}
+
+function streakBrokenReason(status) {
+  if (status === "skipped") return "跳过";
+  if (status === "unanswered") return "未答离开";
+  return "答错";
+}
+
+// Apply a settled-attempt reply (/api/streak, ASR endpoint, corrections) to the UI.
+function applyStreakResponse(data) {
+  if (!data || typeof data !== "object" || data.error) return;
+  const type = data.streak_type === "writing" ? "writing" : (data.streak_type === "recognition" ? "recognition" : null);
+  if (Number.isFinite(data.recognition_streak)) hwStreakByType.recognition = data.recognition_streak;
+  if (Number.isFinite(data.writing_streak)) hwStreakByType.writing = data.writing_streak;
+  if (type && Number.isFinite(data.streak)) hwStreakByType[type] = data.streak;
+  if (type && Number.isFinite(data.coins_awarded)) hwStreakAwardedByType[type] = data.coins_awarded;
+  state.combo = hwStreakByType[currentGameStreakType()] || 0;
+  if (state.combo > state.comboMax) state.comboMax = state.combo;
+  hwStreak = hwStreakByType[hwStreakType] || 0;
+  if (Number.isFinite(data.coins)) {
+    state.coins = data.coins;
+    const coinsBox = document.getElementById("coinsBox");
+    if (coinsBox) coinsBox.textContent = `金币: ${state.coins}`;
+  }
+  if (data.source === "game" && !data.replayed) applyCoinEligibilityFromResponse(data);
+  if (data.coins_earned > 0 && !data.replayed) {
+    showCoinNotification(data.coins_earned, data.streak);
+    spawnConfetti();
+    spawnStarBurst();
+  } else if (data.streak_effect === "+1" && data.streak > 0 && data.streak % 5 === 0) {
+    spawnConfetti();
+  }
+  if (data.stale) {
+    showToast(data.message || "版本已更新，请刷新页面", { kind: "error", duration: 4000 });
+  } else if (data.streak_broken) {
+    showToast(`连击中断（${streakBrokenReason(data.attempt_status)}），重新开始累计`, { kind: "warn" });
+  } else if (data.replayed) {
+    if (data.source === "homework") showToast("重做的题不计连击", { kind: "warn", duration: 1800 });
+  } else if (data.streak_effect === "none" && data.coin_eligible) {
+    if (String(data.note || "").includes("judge_mismatch")) {
+      showToast("这道题的判定需要核对，本题不计连击", { kind: "warn" });
+    } else if (data.message) {
+      showToast(data.message, { kind: "warn", duration: 2200 });
     }
+  }
+  updateScoreboard();
+  updateHwStreakBar();
+}
+
+async function reportUnansweredGameQuestion(options = {}) {
+  if (!state.user || !state.answering || !state.currentQ || state.currentQuestionAttempted) return false;
+  const q = state.currentQ;
+  if (!q.attempt_id || isPracticeOnlyMode(q.mode)) return false;
+  state.currentQuestionAttempted = true;
+  state.answering = false;
+  disableQuestionControls("#optionsArea");
+  const payload = { correct: false, unanswered: true, answer: "" };
+  if (options.keepalive) {
+    sendAttemptReportKeepalive(q, payload);
+    return true;
+  }
+  const hint = document.getElementById("hintArea");
+  if (hint) hint.innerHTML = `<span style="color:#718096;font-weight:700">正在记录未答离开...</span>`;
+  const data = await deliverAttemptReport(q, payload);
+  if (hint && state.currentQ === q) {
+    hint.innerHTML = data
+      ? `<span class="wrong-text">当前题已按未答处理，当前金币连击记录已丢失。</span>`
+      : `<span style="color:#d69e2e;font-weight:700">未答离开已记录在本机，连上网络后会自动提交。</span>`;
+    // Never leave a dead question on screen: always offer 继续 (S8).
+    waitForContinue(loadQuestion, hint);
   }
   return true;
 }
@@ -2265,39 +2633,54 @@ function spawnStarBurst() {
 
 // --- Auth ---
 async function checkLogin() {
+  // Network errors propagate to init(), which shows a retry screen.
   const res = await fetch("/api/me");
   const data = await res.json();
   if (data.logged_in) {
     state.user = data.username;
+    state.sessionExpired = false;
     await loadCoins();
   }
   // Check admin status
-  const adminRes = await fetch("/api/admin/check");
-  const adminData = await adminRes.json();
-  state.isAdmin = adminData.is_admin;
+  try {
+    const adminRes = await fetch("/api/admin/check");
+    const adminData = await adminRes.json();
+    state.isAdmin = !!adminData.is_admin;
+  } catch (e) {
+    state.isAdmin = false;
+  }
   renderUserBar();
 }
 
 async function loadCoins() {
   if (!state.user) return;
-  const [coinRes, shopRes] = await Promise.all([
-    fetch("/api/coins"),
-    fetch("/api/shop"),
-  ]);
-  const data = await coinRes.json();
-  const shopData = await shopRes.json();
+  let data, shopData;
+  try {
+    const [coinRes, shopRes] = await Promise.all([
+      fetch("/api/coins"),
+      fetch("/api/shop"),
+    ]);
+    if (!coinRes.ok) return;
+    data = await coinRes.json();
+    shopData = shopRes.ok ? await shopRes.json() : {};
+  } catch (e) {
+    return;
+  }
   if (shopData.coin_rules) COIN_MILESTONES = shopData.coin_rules;
   if (!data.error) {
     state.coins = data.coins;
     state.gameMinutes = data.game_minutes || 0;
-    state.unansweredByType = {
-      recognition: data.recognition_unanswered_exits || 0,
-      writing: data.writing_unanswered_exits || 0,
+    // Persistent streaks come from the server only.
+    hwStreakByType = {
+      recognition: data.recognition_streak || 0,
+      writing: data.writing_streak || 0,
     };
-    state.unansweredGraceLimit = data.unanswered_grace_limit ?? state.unansweredGraceLimit ?? 0;
-    // Load persistent streak for current mode
-    const isWriting = state.mode === "dictation_handwrite";
-    state.combo = isWriting ? (data.writing_streak || 0) : (data.recognition_streak || 0);
+    hwStreakAwardedByType = {
+      recognition: data.recognition_coins_awarded || 0,
+      writing: data.writing_coins_awarded || 0,
+    };
+    hwStreak = hwStreakByType[hwStreakType] || 0;
+    state.combo = hwStreakByType[currentGameStreakType()] || 0;
     state.comboMax = Math.max(state.comboMax, state.combo);
     const coinsBox = document.getElementById("coinsBox");
     coinsBox.textContent = `金币: ${state.coins}`;
@@ -2333,14 +2716,15 @@ function renderUserBar() {
   }
 }
 
-function showAuthModal() {
+function showAuthModal(message = "") {
   document.getElementById("authModal").classList.remove("hidden");
-  document.getElementById("authError").textContent = "";
-  document.getElementById("authUsername").value = "";
+  document.getElementById("authError").textContent = typeof message === "string" ? message : "";
+  document.getElementById("authUsername").value = state.sessionExpired && state.user ? state.user : "";
   document.getElementById("authPassword").value = "";
   document.getElementById("authCancelBtn").style.display = state.user ? "" : "none";
   switchTab("login");
-  setTimeout(() => document.getElementById("authUsername").focus(), 50);
+  if (typeof message === "string" && message) document.getElementById("authError").textContent = message;
+  setTimeout(() => document.getElementById(state.sessionExpired && state.user ? "authPassword" : "authUsername").focus(), 50);
 }
 
 function hideAuthModal() {
@@ -2397,11 +2781,33 @@ async function submitSetEmail() {
   msg.style.color = "#e53e3e"; msg.textContent = "";
   if (!email || !email.includes("@")) { msg.textContent = "请输入有效邮箱"; return; }
   if (!current) { msg.textContent = "请输入当前登录密码"; return; }
-  const res = await fetch("/api/user/set_email", {
-    method: "POST", headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ email, current_password: current }),
-  });
-  const data = await res.json();
+  let parentPassword = "";
+  let res, data;
+  for (let tries = 0; tries < 3; tries++) {
+    try {
+      res = await fetch("/api/user/set_email", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(parentPassword
+          ? { email, current_password: current, parent_password: parentPassword }
+          : { email, current_password: current }),
+      });
+      data = await res.json();
+    } catch (e) {
+      msg.textContent = "网络中断，连上网络后再试";
+      return;
+    }
+    if (res.status === 403 && data.needs_parent_password) {
+      // Changing the recovery email needs the parent password once one is set.
+      parentPassword = await askPasswordModal({
+        title: "需要家长密码",
+        message: parentPassword ? "家长密码不正确，请重新输入。" : (data.error || "修改找回邮箱需要输入家长密码"),
+        placeholder: "家长密码",
+      });
+      if (!parentPassword) { msg.textContent = data.error || "需要家长密码"; return; }
+      continue;
+    }
+    break;
+  }
   if (!res.ok || data.error) { msg.textContent = data.error || "保存失败"; return; }
   msg.style.color = "#38a169"; msg.textContent = "✓ 邮箱已保存";
   await refreshCpwEmailStatus();
@@ -2559,33 +2965,59 @@ async function submitAuth() {
   const password = document.getElementById("authPassword").value;
   const endpoint = state.authTab === "login" ? "/api/login" : "/api/register";
 
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
-  });
-  const data = await res.json();
+  let res, data;
+  try {
+    res = await fetch(endpoint, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ username, password }),
+    });
+    data = await res.json();
+  } catch (e) {
+    document.getElementById("authError").textContent = "网络中断，连上网络后再试";
+    return;
+  }
 
-  if (data.error) {
-    document.getElementById("authError").textContent = data.error;
+  if (!res.ok || data.error) {
+    document.getElementById("authError").textContent = data.error || "登录失败，请稍后再试";
     return;
   }
 
   if (data.csrf_token) CSRF_TOKEN = data.csrf_token;
+  const resumingSession = state.sessionExpired && state.user && state.user === data.username;
+  if (state.sessionExpired && state.user && state.user !== data.username) {
+    // A different child logged in on an expired session: start clean.
+    location.reload();
+    return;
+  }
+  state.sessionExpired = false;
   state.user = data.username;
   await loadCoins();
-  await loadAppData();
   renderUserBar();
   hideAuthModal();
+  if (resumingSession) {
+    // Resume the current flow: deliver queued answers and wake any waiting question.
+    retryOutboxNow();
+    return;
+  }
+  try { await loadAppData(); } catch (e) {}
   // Switch to homework view after login
-  await switchToHomeworkView();
+  await switchToHomeworkView({ skipQuestionPrompt: true });
+  flushStreakOutbox();
 }
 
 async function doLogout() {
   if (!(await confirmLeavingGameQuestion())) return;
   await saveScore();
-  await fetch("/api/logout", { method: "POST" });
+  // Last chance to deliver queued answers for this child.
+  try { await Promise.race([flushStreakOutbox(), new Promise(r => setTimeout(r, 3000))]); } catch (e) {}
+  try { await fetch("/api/logout", { method: "POST" }); } catch (e) {}
+  cancelAutoAdvance();
+  bumpGameGen();
+  state.currentQ = null;
+  state.answering = false;
   state.user = null;
+  state.sessionExpired = false;
   state.coins = 0;
   state.combo = 0;
   document.getElementById("coinsBox").style.display = "none";
@@ -2665,15 +3097,6 @@ async function showScores() {
 }
 
 // --- Leaderboard ---
-const MODE_LABELS = {
-  char_to_pinyin: "看字选拼音",
-  pinyin_to_char: "看拼音选字",
-  listen_to_char: "听音选字",
-  pinyin_typing: "给汉字注音",
-  dictation_handwrite: "看拼音写词语",
-  read_aloud: "看字读音",
-};
-
 async function showLeaderboard() {
   if (!(await confirmLeavingGameQuestion())) return;
   await saveScore();
@@ -2743,9 +3166,15 @@ async function showShop() {
   }
 
   // Load exchange rate, records, and coin rules
-  const res = await fetch("/api/shop");
-  const data = await res.json();
   const grid = document.getElementById("shopGrid");
+  let data;
+  try {
+    const res = await fetch("/api/shop");
+    data = await res.json();
+  } catch (e) {
+    grid.innerHTML = `<div class="shop-exchange-card"><div class="shop-rate-note">网络中断，连上网络后继续</div><button class="shop-buy-btn" onclick="showShop()">重试</button></div>`;
+    return;
+  }
 
   // Update global coin milestones from server
   if (data.coin_rules) {
@@ -2843,14 +3272,25 @@ async function buySelectedCoins() {
   const minutes = coins / rate;
   if (!confirm(`确定使用 ${coins} 金币兑换 ${minutes} 分钟游戏时间？兑换后会自动记录为已使用。`)) return;
 
-  const res = await fetch("/api/shop/buy", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ coins }),
-  });
-  const data = await res.json();
-  if (data.error) {
-    alert(data.error);
+  if (buySelectedCoins.busy) return;
+  buySelectedCoins.busy = true;
+  let res, data;
+  try {
+    res = await fetch("/api/shop/buy", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ coins }),
+    });
+    data = await res.json();
+  } catch (e) {
+    alert("网络中断，兑换没有完成。连上网络后再试。");
+    return;
+  } finally {
+    buySelectedCoins.busy = false;
+  }
+  if (!res.ok || data.error) {
+    alert(data.error || "兑换失败，请稍后再试");
+    if (res.status !== 401) showShop();
     return;
   }
   state.coins = data.coins;
@@ -2862,10 +3302,10 @@ async function buySelectedCoins() {
 }
 
 // --- Admin ---
-async function showAdminLogin() {
+async function showAdminLogin(message = "") {
   if (!(await confirmLeavingGameQuestion())) return;
   document.getElementById("adminLoginModal").classList.remove("hidden");
-  document.getElementById("adminLoginError").textContent = "";
+  document.getElementById("adminLoginError").textContent = typeof message === "string" ? message : "";
   document.getElementById("adminPassword").value = "";
   setTimeout(() => document.getElementById("adminPassword").focus(), 50);
 }
@@ -3656,10 +4096,22 @@ async function loadDailyLog() {
 // --- Init ---
 async function init() {
   syncAutoNextToggles();
-  await checkLogin();
+  try {
+    await checkLogin();
+  } catch (e) {
+    showInitError();
+    return;
+  }
 
   if (state.user) {
-    await loadAppData();
+    // Deliver answers left over from an earlier visit (offline / closed tab).
+    flushStreakOutbox();
+    try {
+      await loadAppData();
+    } catch (e) {
+      showInitError();
+      return;
+    }
     const lastView = localStorage.getItem("hanzi_view") || "homework";
     if (lastView === "game") {
       await switchToGameView();
@@ -3671,6 +4123,14 @@ async function init() {
     document.getElementById("homeworkView").style.display = "none";
     document.getElementById("gameView").style.display = "none";
     showAuthModal();
+  }
+}
+
+function showInitError() {
+  const bar = document.getElementById("userBar");
+  if (bar) {
+    bar.innerHTML = `<span style="color:#9b2c2c;font-weight:700">网络中断，连上网络后继续</span>
+      <button class="user-btn" onclick="location.reload()">重试</button>`;
   }
 }
 
@@ -3691,11 +4151,10 @@ function renderGrades(grades) {
     btn.onclick = async () => {
       if (!(await confirmLeavingGameQuestion())) return;
       saveScoreAsync();
+      cancelAutoAdvance();
       state.grade = g;
       localStorage.setItem("hanzi_grade", g);
       state.seenQuestions.clear();
-      state.retryQueue = [];
-      state.retryCount = 0;
       await checkCoinEligible();
       updateScoreboard();
       document.querySelectorAll(".grade-btn").forEach(b => b.classList.remove("active"));
@@ -3726,11 +4185,10 @@ function renderModes() {
 async function startFreeLearningMode(mode) {
   if (!(await confirmLeavingGameQuestion())) return;
   saveScoreAsync();
+  cancelAutoAdvance();
   state.mode = mode;
   localStorage.setItem("hanzi_mode", mode);
   state.seenQuestions.clear();
-  state.retryQueue = [];
-  state.retryCount = 0;
   if (state.user) await loadCoins();
   await checkCoinEligible();
   updateScoreboard();
@@ -3741,6 +4199,8 @@ async function startFreeLearningMode(mode) {
 }
 
 function showGameModePicker() {
+  cancelAutoAdvance();
+  bumpGameGen();
   state.currentQ = null;
   state.answering = false;
   state.currentQuestionAttempted = false;
@@ -3765,10 +4225,20 @@ function showGameModePicker() {
 }
 
 // --- Load question ---
+// gameGen changes whenever the game question context is left or replaced, so
+// stale async work (outbox waits, fetches) never renders into a newer state.
+let gameGen = 0;
+function bumpGameGen() {
+  gameGen++;
+  signalOutbox();
+}
+
 async function loadQuestion(reuseCurrentQ) {
+  cancelAutoAdvance();
   state.gameModePickerActive = false;
   state.answering = false;
-  document.getElementById("hintArea").innerHTML = "";
+  const hint = document.getElementById("hintArea");
+  hint.innerHTML = "";
   // Stop any ongoing speech recognition
   if (isRecording) stopRecording();
 
@@ -3778,30 +4248,51 @@ async function loadQuestion(reuseCurrentQ) {
     return;
   }
 
+  bumpGameGen();
+  const gen = gameGen;
+  const isCurrent = () => gen === gameGen;
+  state.currentQ = null;
 
-  let url = `/api/question?grade=${encodeURIComponent(state.grade)}&mode=${state.mode}`;
+  // Earlier answers must reach the server before a new counted question (S7).
+  if (!(await ensureOutboxDelivered(hint, isCurrent))) return;
+  if (!isCurrent()) return;
 
-  // Try to get a question not seen before, with retries
+  const recent = Array.from(state.seenQuestions).slice(-40);
+  let url = `/api/question?grade=${encodeURIComponent(state.grade)}&mode=${encodeURIComponent(state.mode)}`;
+  if (recent.length) url += `&avoid=${encodeURIComponent(recent.join("|"))}`;
+
   let q = null;
-  for (let attempt = 0; attempt < 8; attempt++) {
-    const res = await fetch(url);
+  let res = null;
+  try {
+    res = await fetch(url);
     q = await res.json();
-    if (q.error) break;
-    const qKey = state.mode + "|" + (q.answer || q.question);
-    if (!state.seenQuestions.has(qKey)) {
-      state.seenQuestions.add(qKey);
-      break;
-    }
-    // If we've seen all questions, clear and accept this one
-    if (attempt === 7) {
-      state.seenQuestions.clear();
-      state.seenQuestions.add(qKey);
-    }
+  } catch (e) {
+    q = null;
+  }
+  if (!isCurrent()) return;
+  if (!q || !res || (!res.ok && !q.error) || res.status >= 500) {
+    document.getElementById("questionArea").innerHTML = `<div style="color:#975a16;font-weight:700">网络中断，连上网络后继续</div>`;
+    document.getElementById("optionsArea").innerHTML = "";
+    hint.innerHTML = "";
+    appendContinueButton(() => loadQuestion(), hint).textContent = "重试";
+    return;
   }
 
   if (q.error) {
-    document.getElementById("questionArea").innerHTML = `<div style="color:#e53e3e">${q.error}</div>`;
+    if (res.status === 401) {
+      document.getElementById("questionArea").innerHTML = `<div style="color:#e53e3e">登录已过期，请重新登录</div>`;
+      handleSessionExpired();
+      return;
+    }
+    document.getElementById("questionArea").innerHTML = `<div style="color:#e53e3e">${escapeHtml(q.error)}</div>`;
     return;
+  }
+
+  const answerKey = q.answer || q.question;
+  if (answerKey) {
+    state.seenQuestions.delete(answerKey);
+    state.seenQuestions.add(answerKey);
+    if (state.seenQuestions.size > 200) state.seenQuestions.delete(state.seenQuestions.values().next().value);
   }
 
   renderQuestion(q);
@@ -4037,8 +4528,37 @@ function renderQuestion(q) {
 }
 
 // --- Answer handling ---
-function handleAnswer(selected, q, btn) {
-  if (!state.answering) return;
+// Points for the session score; the streak itself is only ever taken from the server.
+function awardCorrectPoints() {
+  const bonus = Math.min(state.combo + 1, 10);
+  const points = 10 + bonus * 2;
+  state.score += points;
+  return points;
+}
+
+function pulseComboBox() {
+  const comboEl = document.getElementById("comboBox");
+  if (!comboEl) return;
+  comboEl.classList.remove("hot");
+  void comboEl.offsetWidth;
+  comboEl.classList.add("hot");
+}
+
+// Report a wrong/skipped game answer and wait for the server to acknowledge it
+// before the caller reveals the correct answer (S7). Returns false when the
+// question was left meanwhile.
+async function reportGameMiss(q, payload, hint) {
+  if (hint) hint.innerHTML = `<span style="color:#718096;font-weight:700">正在记录...</span>`;
+  const data = await deliverAttemptReport(q, payload, {
+    waitForAck: true,
+    statusEl: hint,
+    isCurrent: () => state.currentQ === q,
+  });
+  return !!data && state.currentQ === q;
+}
+
+async function handleAnswer(selected, q, btn) {
+  if (!state.answering || state.currentQ !== q) return;
   state.answering = false;
 
   const allBtns = document.querySelectorAll(".option-btn");
@@ -4046,6 +4566,7 @@ function handleAnswer(selected, q, btn) {
   disableQuestionControls("#optionsArea");
 
   const isCorrect = selected === q.correct_index;
+  const chosen = q.options[selected];
   const hint = document.getElementById("hintArea");
 
   state.totalQuestions += 1;
@@ -4053,95 +4574,64 @@ function handleAnswer(selected, q, btn) {
   if (isCorrect) {
     btn.classList.add("correct");
     state.correctAnswers += 1;
-    state.combo += 1;
-    if (state.combo > state.comboMax) state.comboMax = state.combo;
-    const bonus = Math.min(state.combo, 10);
-    const points = 10 + bonus * 2;
-    state.score += points;
+    const points = awardCorrectPoints();
     hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; 组词: ${q.word_hint}`;
-
-    if (state.combo > 0 && state.combo % 5 === 0) {
-      spawnConfetti();
-    }
-    reportStreak(true);
-
-    const comboEl = document.getElementById("comboBox");
-    comboEl.classList.remove("hot");
-    void comboEl.offsetWidth;
-    comboEl.classList.add("hot");
-  } else {
-    btn.classList.add("wrong");
-    allBtns[q.correct_index].classList.add("reveal");
-    state.combo = 0;
-    reportStreak(false);
-    hint.innerHTML = `<span class="wrong-text">答错了!</span><br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${q.answer}</span><br><span style="color:#718096">组词: ${q.word_hint}</span>`;
-    const retryAttempt = q._retryAttempt || 0;
-    if (retryAttempt === 0 && !q._wrongRecorded) {
-      q._wrongRecorded = true;
-      recordWrongAnswer(q, q.options[selected]);
-    }
-  }
-
-  updateScoreboard();
-
-  if (isCorrect) {
+    deliverAttemptReport(q, { correct: true, answer: chosen });
+    pulseComboBox();
+    updateScoreboard();
     advanceOrWait(loadQuestion, hint, 800);
-  } else {
-    waitForContinue(loadQuestion, hint, 1600);
+    return;
   }
+
+  btn.classList.add("wrong");
+  if (!q._wrongRecorded) {
+    q._wrongRecorded = true;
+    recordWrongAnswer(q, chosen);
+  }
+  updateScoreboard();
+  if (!(await reportGameMiss(q, { correct: false, answer: chosen }, hint))) return;
+  allBtns[q.correct_index].classList.add("reveal");
+  hint.innerHTML = `<span class="wrong-text">答错了!</span><br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${q.answer}</span><br><span style="color:#718096">组词: ${q.word_hint}</span>`;
+  waitForContinue(loadQuestion, hint, 1600);
 }
 
 // --- Dictation ---
-function handleDictationAnswer(userInput, q) {
-  if (!state.answering) return;
+async function handleDictationAnswer(userInput, q) {
+  if (!state.answering || state.currentQ !== q) return;
   state.currentQuestionAttempted = true;
 
   const isCorrect = hanziAnswersMatch(userInput, q.answer);
   const hint = document.getElementById("hintArea");
 
   state.totalQuestions += 1;
+  state.answering = false;
+  disableQuestionControls("#optionsArea");
+  const submitBtn = document.getElementById("hwSubmitBtn");
+  if (submitBtn) submitBtn.disabled = true;
   if (isCorrect) {
-    state.answering = false;
-    disableQuestionControls("#optionsArea");
-    const submitBtn = document.getElementById("hwSubmitBtn");
-    if (submitBtn) submitBtn.disabled = true;
     state.correctAnswers += 1;
-    state.combo += 1;
-    if (state.combo > state.comboMax) state.comboMax = state.combo;
-    const bonus = Math.min(state.combo, 10);
-    const points = 10 + bonus * 2;
-    state.score += points;
+    const points = awardCorrectPoints();
     hint.innerHTML = `<span class="correct-text">正确! +${points}分</span>`;
-
-    if (state.combo > 0 && state.combo % 5 === 0) spawnConfetti();
-    reportStreak(true);
-    const comboEl = document.getElementById("comboBox");
-    comboEl.classList.remove("hot");
-    void comboEl.offsetWidth;
-    comboEl.classList.add("hot");
+    deliverAttemptReport(q, { correct: true, answer: userInput });
+    pulseComboBox();
     updateScoreboard();
     advanceOrWait(loadQuestion, hint, 800);
-  } else {
-    state.answering = false;
-    disableQuestionControls("#optionsArea");
-    hwRecognizedResult = '';
-    const submitBtn = document.getElementById("hwSubmitBtn");
-    if (submitBtn) submitBtn.disabled = true;
-    state.combo = 0;
-    reportStreak(false);
-    hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${userInput}<br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${q.answer}</span>`;
-    const retryAttempt = q._retryAttempt || 0;
-    if (retryAttempt === 0 && !q._wrongRecorded) {
-      q._wrongRecorded = true;
-      recordWrongAnswer(q, userInput);
-    }
-    updateScoreboard();
-    playStrokeAnimation(q.answer, hint);
-    waitForContinue(loadQuestion, hint, 1600);
+    return;
   }
+
+  hwRecognizedResult = '';
+  if (!q._wrongRecorded) {
+    q._wrongRecorded = true;
+    recordWrongAnswer(q, userInput);
+  }
+  updateScoreboard();
+  if (!(await reportGameMiss(q, { correct: false, answer: userInput }, hint))) return;
+  hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${escapeHtml(userInput)}<br><span style="font-size:28px;font-weight:900;color:#2d3748;display:inline-block;margin:8px 0">正确答案: ${q.answer}</span>`;
+  playStrokeAnimation(q.answer, hint);
+  waitForContinue(loadQuestion, hint, 1600);
 }
 
-function skipGameQuestion() {
+async function skipGameQuestion() {
   if (!state.answering || !state.currentQ) return;
   if (isRecording) stopRecording();
 
@@ -4150,8 +4640,6 @@ function skipGameQuestion() {
   state.answering = false;
   state.currentQuestionAttempted = true;
   state.totalQuestions += 1;
-  state.combo = 0;
-  reportStreak(false);
   recordWrongAnswer(q, "跳过");
   disableQuestionControls("#optionsArea");
 
@@ -4159,16 +4647,20 @@ function skipGameQuestion() {
   const micResult = document.getElementById("micResult");
   if (micStatus) micStatus.textContent = "";
   if (micResult) micResult.textContent = "已跳过";
+  updateScoreboard();
+
+  // 看字读音 is practice-only: nothing to report.
+  if (!isPracticeOnlyMode(q.mode)) {
+    if (!(await reportGameMiss(q, { correct: false, skipped: true, answer: "" }, hint))) return;
+  }
 
   if (hint) {
     hint.innerHTML = skippedFeedbackHTML(q);
     if (q.mode === "dictation_handwrite") {
       playStrokeAnimation(q.answer, hint);
     }
-    updateScoreboard();
     waitForContinue(loadQuestion, hint, feedbackDelay(q, q.mode === "read_aloud" ? 1800 : 1600));
   } else {
-    updateScoreboard();
     waitForContinue(loadQuestion, null, 1600);
   }
 }
@@ -4800,11 +5292,31 @@ async function recognizeHandwriting() {
   }
 }
 
-async function submitHandwriting() {
-  if (!state.answering) return;
+// Per-question submit lock (FE-04): a question object is graded at most once,
+// even when Enter/double taps arrive while recognition is awaiting the network.
+const answerInFlight = new WeakSet();
+async function withAnswerLock(q, fn) {
+  if (!q || answerInFlight.has(q)) return;
+  answerInFlight.add(q);
+  try {
+    return await fn();
+  } finally {
+    answerInFlight.delete(q);
+  }
+}
+
+function submitHandwriting() {
+  if (!state.answering || !state.currentQ) return;
+  const q = state.currentQ;
+  return withAnswerLock(q, () => submitHandwritingLocked(q));
+}
+
+async function submitHandwritingLocked(q) {
+  const stillCurrent = () => state.answering && state.currentQ === q;
   // Auto-recognize if not yet recognized
   if (!hwRecognizedResult && canvasStrokes.length > 0) {
     await recognizeHandwriting();
+    if (!stillCurrent()) return;
   }
   if (!hwRecognizedResult) {
     const recEl = document.getElementById("hwRecognized");
@@ -4839,10 +5351,10 @@ async function submitHandwriting() {
     const strokeOk = await checkCanvasStrokeOrder(state.currentQ.answer, canvasStrokes);
     if (!strokeOk) return; // checkCanvasStrokeOrder handles UI feedback
   }
+  if (!stillCurrent()) return;
 
-  // Don't pre-disable the submit button here — handleDictationAnswer disables
-  // it only in the correct branch so the user can re-submit after a wrong answer.
-  handleDictationAnswer(hwRecognizedResult, state.currentQ);
+  // handleDictationAnswer disables the controls once the answer is graded.
+  await handleDictationAnswer(hwRecognizedResult, q);
 }
 
 // Check stroke order for characters written on a shared canvas
@@ -5307,6 +5819,7 @@ function switchGamePinyinMode(mode) {
 function gamePyInputKeydown(e, idx) {
   if (e.key === 'Enter') {
     e.preventDefault();
+    if (e.repeat) return;
     const nextInput = document.getElementById(`gamePyInput${idx + 1}`);
     if (nextInput) {
       focusPinyinInputById(nextInput);
@@ -5489,8 +6002,13 @@ function pinyinAnswersMatch(userAnswer, expectedAnswer, q, normalizer) {
   });
 }
 
-async function submitGamePinyin() {
-  if (!state.answering) return;
+function submitGamePinyin() {
+  if (!state.answering || !state.currentQ) return;
+  const q = state.currentQ;
+  return withAnswerLock(q, () => submitGamePinyinLocked(q));
+}
+
+async function submitGamePinyinLocked(q) {
   const mode = localStorage.getItem("pinyin_input_mode") || "handwrite";
   if (mode === 'handwrite') {
     let anyStrokes = false;
@@ -5499,6 +6017,7 @@ async function submitGamePinyin() {
     }
     if (!gamePinyinState.recognized && anyStrokes) {
       await recognizeGamePinyin();
+      if (!state.answering || state.currentQ !== q) return;
     }
   }
   const userAnswer = getGamePinyinAnswer();
@@ -5513,48 +6032,37 @@ async function submitGamePinyin() {
     if (el) el.textContent = `拼音格式不对: ${invalidPinyin}。请把拼音写工整，或改用打字。`;
     return;
   }
-  const q = state.currentQ;
   const hint = document.getElementById("hintArea");
   const btn = document.getElementById("gamePinyinSubmitBtn");
 
   let isCorrect = pinyinAnswersMatch(userAnswer, q.answer, q, normalizePinyinGame);
   state.totalQuestions += 1;
   state.currentQuestionAttempted = true;
+  state.answering = false;
+  disableQuestionControls("#optionsArea");
+  if (btn) btn.disabled = true;
 
   if (isCorrect) {
-    state.answering = false;
-    disableQuestionControls("#optionsArea");
-    if (btn) btn.disabled = true;
     state.correctAnswers += 1;
-    state.combo += 1;
-    if (state.combo > state.comboMax) state.comboMax = state.combo;
-    const bonus = Math.min(state.combo, 10);
-    const points = 10 + bonus * 2;
-    state.score += points;
+    const points = awardCorrectPoints();
     hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
-    if (state.combo > 0 && state.combo % 5 === 0) spawnConfetti();
-    reportStreak(true);
-    const comboEl = document.getElementById("comboBox");
-    comboEl.classList.remove("hot"); void comboEl.offsetWidth; comboEl.classList.add("hot");
+    deliverAttemptReport(q, { correct: true, answer: userAnswer });
+    pulseComboBox();
     updateScoreboard();
     advanceOrWait(loadQuestion, hint, 800);
-  } else {
-    state.answering = false;
-    disableQuestionControls("#optionsArea");
-    if (btn) btn.disabled = true;
-    state.combo = 0;
-    reportStreak(false);
-    hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${userAnswer}
-      ${correctAnswerFeedbackHTML(q)}
-      <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
-    const retryAttempt = q._retryAttempt || 0;
-    if (retryAttempt === 0 && !q._wrongRecorded) {
-      q._wrongRecorded = true;
-      recordWrongAnswer(q, userAnswer);
-    }
-    updateScoreboard();
-    waitForContinue(loadQuestion, hint, 1600);
+    return;
   }
+
+  if (!q._wrongRecorded) {
+    q._wrongRecorded = true;
+    recordWrongAnswer(q, userAnswer);
+  }
+  updateScoreboard();
+  if (!(await reportGameMiss(q, { correct: false, answer: userAnswer }, hint))) return;
+  hint.innerHTML = `<span class="wrong-text">答错了!</span> 你写的: ${escapeHtml(userAnswer)}
+    ${correctAnswerFeedbackHTML(q)}
+    <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
+  waitForContinue(loadQuestion, hint, 1600);
 }
 
 // --- Wrong answer recording ---
@@ -5594,7 +6102,7 @@ function recordWrongAnswer(q, userAnswer, trackForScore = true) {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(item),
-  });
+  }).catch(() => {});
 }
 
 function updateScoreboard() {
@@ -5613,8 +6121,13 @@ function calcStreakBarState(combo, milestones) {
   if (!milestones.length) return null;
   const maxStreak = milestones[milestones.length - 1].streak;
   // Cycle: after all milestones, reset bar and count towards next round
-  const cycle = Math.floor(combo / maxStreak);
-  const pos = combo % maxStreak;
+  let cycle = Math.floor(combo / maxStreak);
+  let pos = combo % maxStreak;
+  if (combo > 0 && pos === 0) {
+    // Exactly on the top milestone: show the full bar ("达成!") until the next answer.
+    cycle -= 1;
+    pos = maxStreak;
+  }
   // Shift milestones to absolute values for this cycle
   const shifted = milestones.map(m => ({
     streak: cycle * maxStreak + m.streak,
@@ -5627,8 +6140,24 @@ function calcStreakBarState(combo, milestones) {
   return { combo, pos, cycle, shifted, nextMilestone, trackMax, fillPct };
 }
 
+function setStreakBarMessage(fillId, labelId, rewardId, markersId, text) {
+  const fill = document.getElementById(fillId);
+  const label = document.getElementById(labelId);
+  const reward = document.getElementById(rewardId);
+  const markers = document.getElementById(markersId);
+  if (fill) fill.style.width = "0%";
+  if (label) label.textContent = text;
+  if (reward) reward.textContent = "";
+  if (markers) markers.innerHTML = "";
+}
+
 function updateStreakBar() {
   const bar = document.getElementById("streakBar");
+  if (isPracticeOnlyMode(state.mode)) {
+    if (bar) bar.style.display = "";
+    setStreakBarMessage("streakFill", "streakLabel", "streakReward", "streakMarkers", "看字读音为练习模式，不计连击");
+    return;
+  }
   if (!state.coinEligible) {
     if (bar) bar.style.display = "";
     const fill = document.getElementById("streakFill");
@@ -5685,7 +6214,9 @@ function speakChar(char) {
   const url = `/api/tts?text=${encodeURIComponent(char)}&elongate=true`;
   ttsAudio = new Audio(url);
   ttsAudio.volume = 1.0;
-  ttsAudio.play();
+  // play() rejects when a view switch pauses it early; that is expected.
+  const playing = ttsAudio.play();
+  if (playing && playing.catch) playing.catch(() => {});
 }
 
 // --- Speech Recognition (看字读音 mode) ---
@@ -5820,33 +6351,21 @@ async function handleReadAloudAnswer(alternatives) {
     }
   }
 
+  if (state.currentQ !== q) return;
   state.totalQuestions += 1;
   state.currentQuestionAttempted = true;
+  // 看字读音 is practice-only for now: the browser verdict never touches the
+  // coin streak (only the server ASR endpoint may settle read_aloud attempts).
   if (isCorrect) {
     state.correctAnswers += 1;
-    state.combo += 1;
-    if (state.combo > state.comboMax) state.comboMax = state.combo;
-    const bonus = Math.min(state.combo, 10);
-    const points = 10 + bonus * 2;
-    state.score += points;
+    const points = awardCorrectPoints();
 
     micStatus.textContent = "";
     micResult.innerHTML = `<span style="color:#38a169;font-size:24px">✓ 正确!</span>`;
-    hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; 拼音: ${targetPinyin} &nbsp; 组词: ${q.word_hint || ""}`;
-
-    if (state.combo > 0 && state.combo % 5 === 0) spawnConfetti();
-    reportStreak(true);
-
-    const comboEl = document.getElementById("comboBox");
-    comboEl.classList.remove("hot");
-    void comboEl.offsetWidth;
-    comboEl.classList.add("hot");
+    hint.innerHTML = `<span class="correct-text">正确! +${points}分</span> &nbsp; 拼音: ${targetPinyin} &nbsp; 组词: ${q.word_hint || ""}<br><span style="color:#718096;font-size:13px">练习模式，不计连击</span>`;
 
     advanceOrWait(loadQuestion, hint, 800);
   } else {
-    state.combo = 0;
-    reportStreak(false);
-
     micStatus.textContent = "";
     micResult.innerHTML = `<span style="color:#e53e3e">✗ 你读的: "${recognizedText}"</span>`;
 
@@ -5859,12 +6378,9 @@ async function handleReadAloudAnswer(alternatives) {
 
     setTimeout(() => speakChar(targetChar), 300);
 
-    const retryAttempt = q._retryAttempt || 0;
-    if (retryAttempt === 0 && !q._wrongRecorded) {
+    if (!q._wrongRecorded) {
       q._wrongRecorded = true;
       recordWrongAnswer(q, recognizedText);
-    }
-    if (retryAttempt < 2) {
     }
 
     waitForContinue(loadQuestion, hint, 1800);
@@ -5918,21 +6434,28 @@ function currentHomeworkQuestionContext() {
   return null;
 }
 
+// A displayed homework question whose attempt can still change the streak.
+// Preview and 订正 review never count, and a restarted question that was
+// already answered is a replay, so leaving those costs nothing.
 function isHomeworkQuestionPending() {
   const ctx = currentHomeworkQuestionContext();
-  if (!ctx || !ctx.q || !ctx.answering) return false;
-  return !(lastHwStreakReport
-    && lastHwStreakReport.flow === ctx.flow
-    && lastHwStreakReport.questionIndex === ctx.index);
+  if (!ctx || !ctx.q || !ctx.answering || ctx.flow !== "homework") return false;
+  return !!ctx.q.attempt_id && !ctx.q._reported && (ctx.q.attempt_status || "issued") === "issued";
 }
 
 async function reportUnansweredHomeworkQuestion(keepalive = false) {
   if (!isHomeworkQuestionPending()) return false;
   const ctx = currentHomeworkQuestionContext();
   if (!ctx || !ctx.q) return false;
-  await reportHwStreak(false, questionStreakType(ctx.q), { unanswered: true, keepalive });
-  if (ctx.flow === "review") hwReview.answering = false;
-  else hwQuiz.answering = false;
+  hwQuiz.answering = false;
+  disableQuestionControls("#hwQuizOptionsArea");
+  const payload = { correct: false, unanswered: true, answer: "" };
+  if (keepalive) {
+    sendAttemptReportKeepalive(ctx.q, payload);
+  } else {
+    // Not revealing anything: one delivery try, the outbox retries later.
+    await deliverAttemptReport(ctx.q, payload);
+  }
   return true;
 }
 
@@ -5966,6 +6489,7 @@ async function promptBeforeLeavingHomework() {
   if (!isHomeworkProcessActive()) return true;
   const choice = await showHwExitDialog();
   if (choice === 0) return false;
+  cancelAutoAdvance();
   await reportUnansweredHomeworkQuestion();
   if (choice === 1) await saveActiveHomeworkProgress();
   if (choice === 2) {
@@ -5982,32 +6506,40 @@ async function promptBeforeLeavingHomework() {
 // Save score when leaving the page or switching away
 window.addEventListener("beforeunload", (event) => {
   saveScoreAsync();
-  if (isGameQuestionPending() || isHomeworkProcessActive()) {
-    saveActiveHomeworkProgress(true);
+  if (isHomeworkProcessActive()) saveActiveHomeworkProgress(true);
+  // Only warn when leaving would cost the streak (a counted question is pending).
+  if (isGameQuestionPending() || isHomeworkQuestionPending()) {
     event.preventDefault();
     event.returnValue = "";
     return "";
   }
 });
+// Hiding the tab / locking the tablet only pauses: the question stays open and
+// can be answered on return (S8). Only real page exits count as unanswered.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "hidden") {
-    reportUnansweredGameQuestion();
-    reportUnansweredHomeworkQuestion(true);
     saveScoreAsync();
     saveActiveHomeworkProgress(true);
+  } else if (state.user && readOutbox().length) {
+    retryOutboxNow();
   }
 });
 window.addEventListener("pagehide", () => {
-  reportUnansweredGameQuestion();
+  reportUnansweredGameQuestion({ keepalive: true });
   reportUnansweredHomeworkQuestion(true);
   saveScoreAsync();
   saveActiveHomeworkProgress(true);
+});
+window.addEventListener("online", () => {
+  if (state.user) retryOutboxNow();
 });
 
 document.addEventListener("click", async event => {
   if (!isHomeworkProcessActive()) return;
   if (event.target.closest("#hwQuizSection")) return;
   if (event.target.closest(".hw-exit-overlay")) return;
+  if (event.target.closest("#authModal")) return;
+  if (event.target.closest(".app-toast")) return;
   event.preventDefault();
   event.stopPropagation();
   event.stopImmediatePropagation();
@@ -6036,8 +6568,14 @@ let hwStreak = 0;
 let hwStreakType = "recognition";
 let hwStreakByType = { recognition: 0, writing: 0 };
 let hwStreakAwardedByType = { recognition: 0, writing: 0 };
-let lastHwStreakReport = null;
 let activeHomeworkFlow = "";
+// Bumped whenever a homework/preview/review flow starts or is left, so async
+// waits (outbox acks, fetches) never act on a flow the child already left.
+let hwFlowGen = 0;
+function bumpHwFlowGen() {
+  hwFlowGen++;
+  signalOutbox();
+}
 
 function questionStreakType(q) {
   return q && q.mode === "dictation_handwrite" ? "writing" : "recognition";
@@ -6052,6 +6590,7 @@ function setHwStreakType(type) {
 async function loadHwStreaks() {
   try {
     const coinRes = await fetch("/api/coins");
+    if (!coinRes.ok) return;
     const coinData = await coinRes.json();
     hwStreakByType = {
       recognition: coinData.recognition_streak || 0,
@@ -6061,16 +6600,12 @@ async function loadHwStreaks() {
       recognition: coinData.recognition_coins_awarded || 0,
       writing: coinData.writing_coins_awarded || 0,
     };
-    state.unansweredByType = {
-      recognition: coinData.recognition_unanswered_exits || 0,
-      writing: coinData.writing_unanswered_exits || 0,
-    };
-    state.unansweredGraceLimit = coinData.unanswered_grace_limit ?? state.unansweredGraceLimit ?? 0;
-    state.coins = coinData.coins || state.coins || 0;
+    state.combo = hwStreakByType[currentGameStreakType()] || 0;
+    if (Number.isFinite(coinData.coins)) state.coins = coinData.coins;
     const coinsBox = document.getElementById("coinsBox");
     if (coinsBox) coinsBox.textContent = `金币: ${state.coins}`;
   } catch (e) {
-    hwStreakByType = { recognition: 0, writing: 0 };
+    // Keep the last server values; never invent a streak locally.
   }
 }
 
@@ -6080,90 +6615,45 @@ function getHwStreakMilestones() {
   return (milestones || []).slice().sort((a, b) => a.streak - b.streak);
 }
 
+function hwFlowStreakMessage() {
+  if (activeHomeworkFlow === "preview") return "预习不计连击";
+  if (activeHomeworkFlow === "review") return "复习不计连击";
+  return "";
+}
+
 function updateHwStreakBar() {
+  const message = hwFlowStreakMessage();
+  if (message) {
+    setStreakBarMessage("hwStreakFill", "hwStreakLabel", "hwStreakReward", "hwStreakMarkers", message);
+    return;
+  }
   const milestones = getHwStreakMilestones();
   const barState = calcStreakBarState(hwStreak, milestones);
   if (!barState) return;
   renderStreakBarUI(barState, "hwStreakFill", "hwStreakLabel", "hwStreakReward", "hwStreakMarkers");
 }
 
-function currentHomeworkStreakMeta() {
-  if (activeHomeworkFlow === "review" && hwReview.questions && hwReview.questions.length) {
-    const q = hwReview.questions[hwReview.currentIndex];
-    return {
-      flow: "review",
-      grade: q?.grade || q?._reviewItem?.grade || "",
-      assignmentId: "",
-    };
+// Report a homework/review answer for question q (S1). Preview never reports.
+// Correct answers are reported in the background; for a wrong/skipped answer
+// the caller awaits this before revealing the correct answer. Resolves to
+// true when the caller may continue (acknowledged, or nothing to wait for),
+// false when the child left the question meanwhile.
+async function reportHwAnswer(q, payload, hint) {
+  if (activeHomeworkFlow === "preview" || hwQuiz.isPreview) return true;
+  if (!q || !q.attempt_id) return true;
+  const flow = activeHomeworkFlow;
+  const gen = hwFlowGen;
+  const isCurrent = () => gen === hwFlowGen && activeHomeworkFlow === flow && currentHomeworkQuestionContext()?.q === q;
+  // Only a first answer to a counted homework attempt can change the streak;
+  // replays (restart) and 订正 review never do, so there is nothing to wait for.
+  const counted = flow === "homework" && (q.attempt_status || "issued") === "issued" && !q._reported;
+  if (payload.correct || !counted) {
+    deliverAttemptReport(q, payload);
+    return true;
   }
-  const q = hwQuiz.questions && hwQuiz.questions[hwQuiz.currentIndex];
-  return {
-    flow: activeHomeworkFlow || (hwQuiz.isPreview ? "preview" : "homework"),
-    grade: hwQuiz.grade || q?.grade || q?._reviewItem?.grade || "",
-    assignmentId: activeHomeworkFlow === "homework" ? (hwQuiz.assignmentId || "") : "",
-  };
-}
-
-function reportHwStreak(correct, type = null, options = {}) {
-  if (!state.user) return Promise.resolve(null);
-  const activeQuestion = hwQuiz.questions && hwQuiz.questions[hwQuiz.currentIndex];
-  const streakType = type || questionStreakType(activeQuestion);
-  const mode = streakType === "writing" ? "dictation_handwrite" : "pinyin_typing";
-  const meta = currentHomeworkStreakMeta();
-  const previousStreak = hwStreakByType[streakType] || 0;
-  const previousAwarded = hwStreakAwardedByType[streakType] || 0;
-  const isUnanswered = options.unanswered === true;
-  lastHwStreakReport = {
-    correct,
-    unanswered: isUnanswered,
-    streakType,
-    mode,
-    previousStreak,
-    previousAwarded,
-    flow: activeHomeworkFlow || (hwQuiz.isPreview ? "preview" : "homework"),
-    questionIndex: activeHomeworkFlow === "review" ? hwReview.currentIndex : hwQuiz.currentIndex,
-  };
-  if (correct) hwStreakByType[streakType] = (hwStreakByType[streakType] || 0) + 1;
-  else hwStreakByType[streakType] = 0;
-  if (hwStreakType === streakType) {
-    hwStreak = hwStreakByType[streakType] || 0;
-    updateHwStreakBar();
-  }
-  return fetch("/api/streak", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    keepalive: options.keepalive === true,
-    body: JSON.stringify({
-      correct,
-      unanswered: isUnanswered,
-      mode,
-      source: "homework",
-      grade: meta.grade,
-      assignment_id: meta.assignmentId,
-      flow: meta.flow,
-    }),
-  }).then(r => r.json()).then(data => {
-    syncUnansweredGrace(data, streakType);
-    if (!Number.isFinite(data.streak)) {
-      updateHwStreakBar();
-      return;
-    }
-    hwStreakByType[streakType] = data.streak;
-    if (Number.isFinite(data.coins_awarded)) {
-      hwStreakAwardedByType[streakType] = data.coins_awarded;
-    }
-    if (hwStreakType === streakType) {
-      hwStreak = data.streak;
-      updateHwStreakBar();
-    }
-    if (data.coins_earned > 0) {
-      state.coins = data.coins;
-      document.getElementById("coinsBox").textContent = `金币: ${state.coins}`;
-      showCoinNotification(data.coins_earned, data.streak);
-      spawnConfetti();
-      spawnStarBurst();
-    }
-  }).catch(() => {});
+  if (hint) hint.innerHTML = `<span style="color:#718096;font-weight:700">正在记录...</span>`;
+  const data = await deliverAttemptReport(q, payload, { waitForAck: true, statusEl: hint, isCurrent });
+  return !!data && isCurrent();
 }
 
 function currentHomeworkQuestionForReport() {
@@ -6237,30 +6727,11 @@ function removeCorrectedWrongItem(list, q, userAnswer) {
   }
 }
 
-function syncCorrectedStreak(ctx, data) {
-  const type = ctx.streakType || "recognition";
-  if (Number.isFinite(data.streak)) {
-    hwStreakByType[type] = data.streak;
-    if (hwStreakType === type) hwStreak = data.streak;
-  }
-  if (Number.isFinite(data.coins_awarded)) {
-    hwStreakAwardedByType[type] = data.coins_awarded;
-  }
-  if (Number.isFinite(data.coins)) {
-    state.coins = data.coins;
-    const coinsBox = document.getElementById("coinsBox");
-    if (coinsBox) coinsBox.textContent = `金币: ${state.coins}`;
-  }
-  updateHwStreakBar();
-  if (data.coins_earned > 0) {
-    showCoinNotification(data.coins_earned, data.streak);
-  }
-}
-
 function applyRecognitionCorrection(ctx, data) {
   const q = ctx.q;
   if (!q) return;
-  syncCorrectedStreak(ctx, data || {});
+  q.attempt_status = "correct";
+  applyStreakResponse(Object.assign({}, data || {}, { source: "correction" }));
   if (ctx.flow === "review") {
     const qKey = `${q.question}_${q.mode}`;
     if (!hwReview.answeredCorrectly.has(qKey)) {
@@ -6296,67 +6767,106 @@ function applyRecognitionCorrection(ctx, data) {
   }
 }
 
+let recognitionIssueBusy = false;
 async function reportRecognitionIssue() {
   if (!state.user) {
     alert("请先登录，再上报识别问题。");
     return;
   }
+  if (recognitionIssueBusy) return;
+  // A pending auto-next must not move on while the dialogs are open (FE-21).
+  pauseAutoAdvance();
   const ctx = currentHomeworkQuestionForReport();
   if (!ctx || !ctx.q) {
     alert("当前没有可上报的作业题目。");
     return;
   }
   const q = ctx.q;
-  const streakInfo = lastHwStreakReport && lastHwStreakReport.streakType === ctx.streakType
-    ? lastHwStreakReport
-    : { previousStreak: hwStreakByType[ctx.streakType] || 0, previousAwarded: hwStreakAwardedByType[ctx.streakType] || 0 };
-  const payload = {
-    source: ctx.flow,
-    assignment_id: ctx.assignmentId,
-    question_index: ctx.index + 1,
-    grade: ctx.grade,
-    mode: q.mode,
-    question: q.context_word ? `${q.question}（${q.context_word}）` : q.question,
-    expected: q.answer || "",
-    recognized: ctx.recognized || "",
-    character: q.display_char || q.answer || q.question || "",
-    streak_type: ctx.streakType,
-    previous_streak: streakInfo.previousStreak || 0,
-    previous_awarded: streakInfo.previousAwarded || 0,
-    image: homeworkCanvasImageForReport(),
-  };
-  try {
-    const reportRes = await fetch("/api/recognition/report", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
-    const reportData = await reportRes.json();
-    if (!reportRes.ok || reportData.error) {
-      alert(reportData.error || "上报失败，请稍后再试。");
-      return;
-    }
-  } catch(e) {
-    alert("上报失败，请稍后再试。");
+  // Only an answer that was judged wrong can be a recognition error.
+  if (!q._judgedWrong) {
+    alert("请先作答。只有被判错的题目才能上报识别有误。");
     return;
   }
-
-  const password = prompt("识别问题已上报给管理员。如管理员确认本题应判正确，请输入管理员密码立即更正；不输入则只上报。");
-  if (!password) return;
+  recognitionIssueBusy = true;
   try {
-    const correctRes = await fetch("/api/recognition/correct", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ ...payload, admin_password: password }),
-    });
-    const correctData = await correctRes.json();
-    if (!correctRes.ok || correctData.error) {
-      alert(correctData.error || "更正失败。");
+    const payload = {
+      source: ctx.flow,
+      assignment_id: ctx.assignmentId,
+      question_index: ctx.index + 1,
+      grade: ctx.grade,
+      mode: q.mode,
+      question: q.context_word ? `${q.question}（${q.context_word}）` : q.question,
+      expected: q.answer || "",
+      recognized: ctx.recognized || q._userAnswer || "",
+      character: q.display_char || q.answer || q.question || "",
+      streak_type: ctx.streakType,
+      attempt_id: q.attempt_id || null,
+      image: homeworkCanvasImageForReport(),
+    };
+    try {
+      const reportRes = await fetch("/api/recognition/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const reportData = await reportRes.json();
+      if (!reportRes.ok || reportData.error) {
+        alert(reportData.error || "上报失败，请稍后再试。");
+        return;
+      }
+    } catch(e) {
+      alert("上报失败，请稍后再试。");
       return;
     }
-    applyRecognitionCorrection(ctx, correctData);
-  } catch(e) {
-    alert("更正失败，请稍后再试。");
+
+    // Preview never counts, and a question without a server attempt cannot be corrected.
+    if (ctx.flow === "preview" || !q.attempt_id) {
+      alert("识别问题已上报给管理员。");
+      return;
+    }
+    let error = "";
+    while (true) {
+      const password = await askPasswordModal({
+        title: "识别问题已上报",
+        message: "如管理员确认本题应判正确，请输入管理员密码立即更正；点“取消”则只上报。",
+        placeholder: "管理员密码",
+        confirmLabel: "更正",
+        error,
+      });
+      if (!password) return;
+      // The child may have moved on while the dialog was open.
+      const now = currentHomeworkQuestionForReport();
+      if (!now || now.q !== q) {
+        alert("题目已经切换，无法更正。");
+        return;
+      }
+      let correctRes, correctData;
+      try {
+        correctRes = await fetch("/api/recognition/correct", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ attempt_id: q.attempt_id, admin_password: password }),
+        });
+        correctData = await correctRes.json();
+      } catch(e) {
+        alert("网络中断，更正没有完成，请稍后再试。");
+        return;
+      }
+      if (correctRes.status === 401) {
+        error = correctData.error || "管理员密码错误";
+        continue;
+      }
+      if (!correctRes.ok || correctData.error) {
+        alert(correctData.error || "更正失败。");
+        return;
+      }
+      const latest = currentHomeworkQuestionForReport();
+      if (latest && latest.q === q) applyRecognitionCorrection(ctx, correctData);
+      else applyStreakResponse(Object.assign({}, correctData, { source: "correction" }));
+      return;
+    }
+  } finally {
+    recognitionIssueBusy = false;
   }
 }
 
@@ -6395,6 +6905,15 @@ let hwIsDrawing = false;
 async function switchToHomeworkView(options = {}) {
   if (!options.skipQuestionPrompt && !(await confirmLeavingGameQuestion())) return;
   saveScoreAsync();
+  // Leave the game cleanly: no stale auto-next, mic or audio in the hidden view (FE-05).
+  cancelAutoAdvance();
+  bumpGameGen();
+  bumpHwFlowGen();
+  if (isRecording) stopRecording();
+  if (ttsAudio) { try { ttsAudio.pause(); } catch (e) {} }
+  state.currentQ = null;
+  state.answering = false;
+  activeHomeworkFlow = "";
   localStorage.setItem("hanzi_view", "homework");
   const hwView = document.getElementById("homeworkView");
   hwView.style.display = "flex";
@@ -6413,6 +6932,10 @@ async function switchToHomeworkView(options = {}) {
 
 async function switchToGameView() {
   if (isHomeworkProcessActive() && !(await promptBeforeLeavingHomework())) return;
+  cancelAutoAdvance();
+  bumpHwFlowGen();
+  clearInterval(hwQuiz.timerInterval);
+  clearInterval(hwReview.timerInterval);
   localStorage.setItem("hanzi_view", "game");
   document.getElementById("homeworkView").style.display = "none";
   document.getElementById("gameView").style.display = "";
@@ -6435,12 +6958,18 @@ function bookReviewCompleteHtml(plan) {
 
 async function restartBookReviewPlan() {
   if (!confirm("确定重新开始分册复习吗？系统会从第1天开始布置。")) return;
-  const res = await fetch("/api/homework/book_review/restart", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({}),
-  });
-  const data = await res.json();
+  let res, data;
+  try {
+    res = await fetch("/api/homework/book_review/restart", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    data = await res.json();
+  } catch (e) {
+    alert("网络中断，连上网络后再试");
+    return;
+  }
   if (!res.ok || data.error) {
     alert(data.error || "重新开始失败，请稍后再试。");
     return;
@@ -6448,10 +6977,33 @@ async function restartBookReviewPlan() {
   await loadHomeworkToday();
 }
 
+function showHomeworkLoadError(content, message) {
+  content.innerHTML = `<div class="hw-no-plan">
+    <p style="font-size:40px">📶</p>
+    <p>${escapeHtml(message || "网络中断，连上网络后继续")}</p>
+    <button type="button" onclick="loadHomeworkToday();loadHomeworkProgress()" style="margin-top:8px;padding:8px 20px;border:none;border-radius:8px;background:#667eea;color:#fff;font-weight:700;cursor:pointer">重试</button>
+  </div>`;
+}
+
 async function loadHomeworkToday() {
-  const res = await fetch("/api/homework/today");
-  const data = await res.json();
   const content = document.getElementById("hwTodayContent");
+  let res, data;
+  try {
+    res = await fetch("/api/homework/today");
+    data = await res.json();
+  } catch (e) {
+    showHomeworkLoadError(content);
+    return;
+  }
+  if (res.status === 401) {
+    showHomeworkLoadError(content, "登录已过期，请重新登录");
+    handleSessionExpired();
+    return;
+  }
+  if (!res.ok || data.error) {
+    showHomeworkLoadError(content, data.error || "加载作业失败，请重试");
+    return;
+  }
   const reviewSection = document.getElementById("hwReviewSection");
   const reviewContent = document.getElementById("hwReviewContent");
 
@@ -6576,8 +7128,14 @@ async function loadHomeworkToday() {
 
 // --- Load homework progress ---
 async function loadHomeworkProgress() {
-  const res = await fetch("/api/homework/progress");
-  const data = await res.json();
+  let data;
+  try {
+    const res = await fetch("/api/homework/progress");
+    if (!res.ok) return;
+    data = await res.json();
+  } catch (e) {
+    return;
+  }
 
   if (!data.progress || data.progress.length === 0) {
     document.getElementById("hwProgressSection").style.display = "none";
@@ -6585,11 +7143,7 @@ async function loadHomeworkProgress() {
     return;
   }
 
-  if (!data.progress || data.progress.length === 0) {
-    document.getElementById("hwProgressSection").style.display = "none";
-  } else {
-    document.getElementById("hwProgressSection").style.display = "";
-  }
+  document.getElementById("hwProgressSection").style.display = "";
   const grid = document.getElementById("hwProgressGrid");
   const circumference = 2 * Math.PI * 25;
 
@@ -6651,9 +7205,22 @@ function startHwPreview(assignmentId) {
 }
 
 async function doStartPreview(mode) {
-  const res = await fetch(`/api/homework/preview/${previewAssignmentId}?mode=${mode}`);
-  const data = await res.json();
+  if (doStartPreview.busy) return;
+  doStartPreview.busy = true;
+  let data;
+  try {
+    const res = await fetch(`/api/homework/preview/${previewAssignmentId}?mode=${encodeURIComponent(mode)}`);
+    data = await res.json();
+    if (!res.ok && !data.error) data.error = "加载预习失败，请重试";
+  } catch (e) {
+    alert("网络中断，连上网络后再试");
+    return;
+  } finally {
+    doStartPreview.busy = false;
+  }
   if (data.error) { alert(data.error); return; }
+  cancelAutoAdvance();
+  bumpHwFlowGen();
 
   hwQuiz.assignmentId = null; // preview, not graded
   hwQuiz.type = "preview";
@@ -6671,6 +7238,7 @@ async function doStartPreview(mode) {
   hwQuiz.retryMap = {};
   hwQuiz.isPreview = true;
   hwQuiz.finishing = false;
+  hwQuiz.submitTimeSpent = 0;
   activeHomeworkFlow = "preview";
 
   document.getElementById("hwTodaySection").style.display = "none";
@@ -6689,17 +7257,70 @@ async function doStartPreview(mode) {
   clearInterval(hwQuiz.timerInterval);
   hwQuiz.timerInterval = setInterval(updateHwTimer, 1000);
 
+  // Preview never touches the coin streak (server enforces it too).
   document.getElementById("hwStreakBar").style.display = "";
-  await loadHwStreaks();
   setHwStreakType("recognition");
   showHwQuizQuestion();
 }
 
 // --- Homework Quiz ---
+// Item key matching the server's _attempt_item_key (char|pinyin, or the word).
+function clientAttemptItemKey(q) {
+  if (!q) return "";
+  if (q.mode === "dictation_handwrite") return String(q.answer || q.display_char || "");
+  if (q.mode === "pinyin_to_char") return `${q.display_char || q.answer || ""}|${q.display_pinyin || q.question || ""}`;
+  if (q.mode === "listen_to_char") return `${q.display_char || q.answer || q.question || ""}|${q.display_pinyin || q.question_pinyin || ""}`;
+  return `${q.display_char || q.question || ""}|${q.display_pinyin || q.answer || ""}`;
+}
+
+// Saved progress (localStorage, possibly from before attempts existed) must use
+// this assignment's server-issued attempts, with the server's current status.
+function attachServerAttempts(savedQs, serverQs) {
+  const statusById = new Map();
+  const idsByKey = new Map();
+  serverQs.forEach(q => {
+    if (!q || !q.attempt_id) return;
+    statusById.set(String(q.attempt_id), q.attempt_status || "issued");
+    const key = `${q.mode}#${clientAttemptItemKey(q)}`;
+    if (!idsByKey.has(key)) idsByKey.set(key, []);
+    idsByKey.get(key).push(q.attempt_id);
+  });
+  const used = new Set(savedQs.filter(q => q && q.attempt_id && statusById.has(String(q.attempt_id))).map(q => String(q.attempt_id)));
+  return savedQs.map(q => {
+    const out = Object.assign({}, q);
+    delete out._reported;
+    if (!(out.attempt_id && statusById.has(String(out.attempt_id)))) {
+      const ids = idsByKey.get(`${out.mode}#${clientAttemptItemKey(out)}`) || [];
+      const free = ids.filter(id => !used.has(String(id)));
+      const chosen = free.length ? free[0] : (ids[0] || null);
+      if (chosen) used.add(String(chosen));
+      out.attempt_id = chosen;
+    }
+    out.attempt_status = out.attempt_id ? statusById.get(String(out.attempt_id)) : undefined;
+    if (!out.attempt_id) delete out.attempt_id;
+    return out;
+  });
+}
+
 async function startHwQuiz(assignmentId) {
-  const res = await fetch(`/api/homework/start/${assignmentId}`);
-  const data = await res.json();
+  if (startHwQuiz.busy) return;
+  startHwQuiz.busy = true;
+  let data;
+  try {
+    // Answers from an earlier visit must be delivered before restarting.
+    if (state.user && readOutbox().length) await flushStreakOutbox();
+    const res = await fetch(`/api/homework/start/${assignmentId}`);
+    data = await res.json();
+    if (!res.ok && !data.error) data.error = "加载作业失败，请重试";
+  } catch (e) {
+    alert("网络中断，连上网络后再试");
+    return;
+  } finally {
+    startHwQuiz.busy = false;
+  }
   if (data.error) { alert(data.error); return; }
+  cancelAutoAdvance();
+  bumpHwFlowGen();
 
   hwQuiz.assignmentId = assignmentId;
   hwQuiz.type = data.type;
@@ -6717,6 +7338,7 @@ async function startHwQuiz(assignmentId) {
   hwQuiz.firstAttemptWrong = new Set();
   hwQuiz.retryMap = {};
   hwQuiz.finishing = false;
+  hwQuiz.submitTimeSpent = 0;
   activeHomeworkFlow = "homework";
 
   // Restore saved progress from localStorage (auto-saved after every
@@ -6730,9 +7352,9 @@ async function startHwQuiz(assignmentId) {
     saved = data.saved_progress || null;
   }
   if (hasSavedHwQuizProgress(saved)) {
-    let savedQs = saved.questions || null;
+    let savedQs = Array.isArray(saved.questions) ? saved.questions : null;
     // Strip old retry copies that inflated the question array
-    if (savedQs) savedQs = savedQs.filter(q => !q._isRetry);
+    if (savedQs) savedQs = attachServerAttempts(savedQs.filter(q => q && !q._isRetry), data.questions || []);
     const qs = savedQs || hwQuiz.questions;
     const ci = Math.min(saved.currentIndex || 0, qs.length);
     if (ci >= 0 && ci < qs.length) {
@@ -6774,7 +7396,9 @@ async function startHwQuiz(assignmentId) {
   clearInterval(hwQuiz.timerInterval);
   hwQuiz.timerInterval = setInterval(updateHwTimer, 1000);
 
+  const gen = hwFlowGen;
   await loadHwStreaks();
+  if (gen !== hwFlowGen) return;
   setHwStreakType(data.type === "writing" ? "writing" : "recognition");
 
   showHwQuizQuestion();
@@ -7098,6 +7722,7 @@ function switchHwPinyinMode(mode) {
 function hwPyInputKeydown(e, idx) {
   if (e.key === 'Enter') {
     e.preventDefault();
+    if (e.repeat) return;
     const nextInput = document.getElementById(`hwPyInput${idx + 1}`);
     if (nextInput) {
       focusPinyinInputById(nextInput);
@@ -7114,6 +7739,7 @@ function hwPyInputKeydown(e, idx) {
 function hwReviewPyInputKeydown(e, idx) {
   if (e.key === 'Enter') {
     e.preventDefault();
+    if (e.repeat) return;
     const nextInput = document.getElementById(`hwPyInput${idx + 1}`);
     if (nextInput) {
       focusPinyinInputById(nextInput);
@@ -7256,31 +7882,39 @@ function recordHwQuizWrong(q, userAnswer) {
   hwQuiz.retryMap[qKey] = retryCount + 1;
 }
 
-function skipHwQuizQuestion() {
+function currentHwQuizQuestion() {
+  return hwQuiz.questions && hwQuiz.questions[hwQuiz.currentIndex];
+}
+
+async function skipHwQuizQuestion() {
   if (!hwQuiz.answering || !hwQuiz.questions || !hwQuiz.questions.length) return;
   const q = hwQuiz.questions[hwQuiz.currentIndex];
   if (!q) return;
   hwQuiz.answering = false;
   disableQuestionControls("#hwQuizOptionsArea");
-  reportHwStreak(false, questionStreakType(q));
   recordHwQuizWrong(q, "跳过");
+  saveHwQuizProgressAfterCurrentAnswer();
 
   const hint = document.getElementById("hwQuizHint");
+  if (!(await reportHwAnswer(q, { correct: false, skipped: true, answer: "" }, hint))) return;
   if (hint) {
     hint.innerHTML = skippedFeedbackHTML(q);
-    saveHwQuizProgressAfterCurrentAnswer();
     if (q.mode === "dictation_handwrite") {
       playStrokeAnimation(q.answer, hint);
     }
     waitForContinue(nextHwQuestion, hint, feedbackDelay(q, 1600));
   } else {
-    saveHwQuizProgressAfterCurrentAnswer();
     waitForContinue(nextHwQuestion, null, 1600);
   }
 }
 
-async function hwPinyinSubmit() {
-  if (!hwQuiz.answering) return;
+function hwPinyinSubmit() {
+  const q = currentHwQuizQuestion();
+  if (!hwQuiz.answering || !q) return;
+  return withAnswerLock(q, () => hwPinyinSubmitLocked(q));
+}
+
+async function hwPinyinSubmitLocked(q) {
   const mode = localStorage.getItem("pinyin_input_mode") || "handwrite";
   if (mode === 'handwrite') {
     let anyStrokes = false;
@@ -7289,6 +7923,7 @@ async function hwPinyinSubmit() {
     }
     if (!pinyinState.recognized && anyStrokes) {
       await recognizePinyin();
+      if (!hwQuiz.answering || currentHwQuizQuestion() !== q) return;
     }
   }
   const userAnswer = getHwPinyinAnswer();
@@ -7303,55 +7938,54 @@ async function hwPinyinSubmit() {
     if (el) el.textContent = `拼音格式不对: ${invalidPinyin}。请把拼音写工整，或改用打字。`;
     return;
   }
-  const q = hwQuiz.questions[hwQuiz.currentIndex];
   const hint = document.getElementById("hwQuizHint");
   const btn = document.getElementById("pinyinSubmitBtn");
 
   let isCorrect = pinyinAnswersMatch(userAnswer, q.answer, q, normalizePinyin);
   const qKey = q._origIndex !== undefined ? q._origIndex : q.question;
+  hwQuiz.answering = false;
+  disableQuestionControls("#hwQuizOptionsArea");
+  if (btn) btn.disabled = true;
 
   if (isCorrect) {
-    hwQuiz.answering = false;
-    disableQuestionControls("#hwQuizOptionsArea");
-    if (btn) btn.disabled = true;
     if (!hwQuiz.answeredCorrectly.has(qKey)) {
       if (!hwQuiz.firstAttemptWrong.has(qKey)) hwQuiz.correctCount++;
       hwQuiz.answeredCorrectly.add(qKey);
     }
-    reportHwStreak(true);
+    reportHwAnswer(q, { correct: true, answer: userAnswer }, hint);
     hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
     autoSaveHwQuiz(Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     saveHwQuizProgressToServer(false, Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     advanceOrWait(nextHwQuestion, hint, feedbackDelay(q, 800));
-  } else {
-    hwQuiz.firstAttemptWrong.add(qKey);
-    hwQuiz.answering = false;
-    disableQuestionControls("#hwQuizOptionsArea");
-    if (btn) btn.disabled = true;
-    reportHwStreak(false);
-    const retryCount = hwQuiz.retryMap[qKey] || 0;
-    if (retryCount === 0) {
-      hwQuiz.wrongItems.push({
-        character: q.display_char || q.question,
-        pinyin: q.display_pinyin || q.answer,
-        words: q.word_hint || "",
-        mode: q.mode,
-        question: q.context_word ? `${q.question}（${q.context_word}）` : q.question,
-        correct_answer: q.answer,
-        user_answer: userAnswer,
-      });
-      recordWrongAnswer(q, userAnswer, false);
-    }
-    hwQuiz.retryMap[qKey] = retryCount + 1;
-    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${userAnswer}
-      ${correctAnswerFeedbackHTML(q)}
-      <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
-    saveHwQuizProgressAfterCurrentAnswer();
-    waitForContinue(nextHwQuestion, hint, 1600);
+    return;
   }
+
+  hwQuiz.firstAttemptWrong.add(qKey);
+  q._judgedWrong = true;
+  q._userAnswer = userAnswer;
+  const retryCount = hwQuiz.retryMap[qKey] || 0;
+  if (retryCount === 0) {
+    hwQuiz.wrongItems.push({
+      character: q.display_char || q.question,
+      pinyin: q.display_pinyin || q.answer,
+      words: q.word_hint || "",
+      mode: q.mode,
+      question: q.context_word ? `${q.question}（${q.context_word}）` : q.question,
+      correct_answer: q.answer,
+      user_answer: userAnswer,
+    });
+    recordWrongAnswer(q, userAnswer, false);
+  }
+  hwQuiz.retryMap[qKey] = retryCount + 1;
+  saveHwQuizProgressAfterCurrentAnswer();
+  if (!(await reportHwAnswer(q, { correct: false, answer: userAnswer }, hint))) return;
+  hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userAnswer)}
+    ${correctAnswerFeedbackHTML(q)}
+    <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
+  waitForContinue(nextHwQuestion, hint, 1600);
 }
 
-function hwQuizAnswer(selected, correctIdx) {
+async function hwQuizAnswer(selected, correctIdx) {
   if (!hwQuiz.answering) return;
   hwQuiz.answering = false;
 
@@ -7363,6 +7997,7 @@ function hwQuizAnswer(selected, correctIdx) {
   const isCorrect = selected === correctIdx;
   const hint = document.getElementById("hwQuizHint");
   const qKey = q._origIndex !== undefined ? q._origIndex : q.question;
+  const chosen = btns[selected]?.textContent || "";
 
   if (isCorrect) {
     btns[selected].classList.add("correct");
@@ -7370,87 +8005,88 @@ function hwQuizAnswer(selected, correctIdx) {
       if (!hwQuiz.firstAttemptWrong.has(qKey)) hwQuiz.correctCount++;
       hwQuiz.answeredCorrectly.add(qKey);
     }
-    reportHwStreak(true);
+    reportHwAnswer(q, { correct: true, answer: chosen }, hint);
     hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
     autoSaveHwQuiz(Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     saveHwQuizProgressToServer(false, Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     advanceOrWait(nextHwQuestion, hint, feedbackDelay(q, 800));
-  } else {
-    hwQuiz.firstAttemptWrong.add(qKey);
-    btns[selected].classList.add("wrong");
-    btns[correctIdx].classList.add("reveal");
-    reportHwStreak(false);
-    const retryCount = hwQuiz.retryMap[qKey] || 0;
-    if (retryCount === 0) {
-      hwQuiz.wrongItems.push({
-        character: q.display_char || q.answer,
-        pinyin: q.display_pinyin || q.question,
-        words: q.word_hint || "",
-        mode: q.mode,
-        question: q.context_word ? `${q.question}（${q.context_word}）` : q.question,
-        correct_answer: q.answer,
-        user_answer: btns[selected]?.textContent || "",
-      });
-      recordWrongAnswer(q, btns[selected]?.textContent || "", false);
-    }
-    hwQuiz.retryMap[qKey] = retryCount + 1;
-    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${q.answer}</strong>
-      ${q.word_hint ? '<br>组词: ' + q.word_hint : ''}`;
-    saveHwQuizProgressAfterCurrentAnswer();
-    waitForContinue(nextHwQuestion, hint, feedbackDelay(q, 1600));
+    return;
   }
+
+  hwQuiz.firstAttemptWrong.add(qKey);
+  q._judgedWrong = true;
+  q._userAnswer = chosen;
+  btns[selected].classList.add("wrong");
+  const retryCount = hwQuiz.retryMap[qKey] || 0;
+  if (retryCount === 0) {
+    hwQuiz.wrongItems.push({
+      character: q.display_char || q.answer,
+      pinyin: q.display_pinyin || q.question,
+      words: q.word_hint || "",
+      mode: q.mode,
+      question: q.context_word ? `${q.question}（${q.context_word}）` : q.question,
+      correct_answer: q.answer,
+      user_answer: chosen,
+    });
+    recordWrongAnswer(q, chosen, false);
+  }
+  hwQuiz.retryMap[qKey] = retryCount + 1;
+  saveHwQuizProgressAfterCurrentAnswer();
+  if (!(await reportHwAnswer(q, { correct: false, answer: chosen }, hint))) return;
+  if (btns[correctIdx]) btns[correctIdx].classList.add("reveal");
+  hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${q.answer}</strong>
+    ${q.word_hint ? '<br>组词: ' + q.word_hint : ''}`;
+  waitForContinue(nextHwQuestion, hint, feedbackDelay(q, 1600));
 }
 
-function hwHandleHwAnswer(userInput) {
-  if (!hwQuiz.answering) return;
+async function hwHandleHwAnswer(userInput, q = currentHwQuizQuestion()) {
+  if (!hwQuiz.answering || !q || currentHwQuizQuestion() !== q) return;
 
-  const q = hwQuiz.questions[hwQuiz.currentIndex];
   const isCorrect = hanziAnswersMatch(userInput, q.answer);
   const hint = document.getElementById("hwQuizHint");
   const qKey = q._origIndex !== undefined ? q._origIndex : q.question;
+  hwQuiz.answering = false;
+  disableQuestionControls("#hwQuizOptionsArea");
+  const submitBtn = document.getElementById("hwQuizSubmitBtn");
+  if (submitBtn) submitBtn.disabled = true;
 
   if (isCorrect) {
-    hwQuiz.answering = false;
-    disableQuestionControls("#hwQuizOptionsArea");
-    const submitBtn = document.getElementById("hwQuizSubmitBtn");
-    if (submitBtn) submitBtn.disabled = true;
     if (!hwQuiz.answeredCorrectly.has(qKey)) {
       if (!hwQuiz.firstAttemptWrong.has(qKey)) hwQuiz.correctCount++;
       hwQuiz.answeredCorrectly.add(qKey);
     }
-    reportHwStreak(true);
+    reportHwAnswer(q, { correct: true, answer: userInput }, hint);
     hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span>`;
     autoSaveHwQuiz(Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     saveHwQuizProgressToServer(false, Math.min(hwQuiz.currentIndex + 1, hwQuiz.questions.length - 1));
     advanceOrWait(nextHwQuestion, hint, 800);
-  } else {
-    hwQuiz.firstAttemptWrong.add(qKey);
-    hwQuiz.answering = false;
-    disableQuestionControls("#hwQuizOptionsArea");
-    hwQuizRecognizedResult2 = '';
-    const submitBtn = document.getElementById("hwQuizSubmitBtn");
-    if (submitBtn) submitBtn.disabled = true;
-    reportHwStreak(false);
-    const retryCount = hwQuiz.retryMap[qKey] || 0;
-    if (retryCount === 0) {
-      hwQuiz.wrongItems.push({
-        character: q.answer,
-        pinyin: q.question,
-        words: q.answer,
-        mode: q.mode,
-        question: q.question,
-        correct_answer: q.answer,
-        user_answer: userInput,
-      });
-      recordWrongAnswer(q, userInput, false);
-    }
-    hwQuiz.retryMap[qKey] = retryCount + 1;
-    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${userInput}
-      <br>正确答案: <strong style="font-size:24px">${q.answer}</strong>`;
-    saveHwQuizProgressAfterCurrentAnswer();
-    playStrokeAnimation(q.answer, hint);
-    waitForContinue(nextHwQuestion, hint, 1600);
+    return;
   }
+
+  hwQuiz.firstAttemptWrong.add(qKey);
+  q._judgedWrong = true;
+  q._userAnswer = userInput;
+  hwQuizRecognizedResult2 = '';
+  const retryCount = hwQuiz.retryMap[qKey] || 0;
+  if (retryCount === 0) {
+    hwQuiz.wrongItems.push({
+      character: q.answer,
+      pinyin: q.question,
+      words: q.answer,
+      mode: q.mode,
+      question: q.question,
+      correct_answer: q.answer,
+      user_answer: userInput,
+    });
+    recordWrongAnswer(q, userInput, false);
+  }
+  hwQuiz.retryMap[qKey] = retryCount + 1;
+  saveHwQuizProgressAfterCurrentAnswer();
+  if (!(await reportHwAnswer(q, { correct: false, answer: userInput }, hint))) return;
+  hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userInput)}
+    <br>正确答案: <strong style="font-size:24px">${q.answer}</strong>`;
+  playStrokeAnimation(q.answer, hint);
+  waitForContinue(nextHwQuestion, hint, 1600);
 }
 
 function buildHwQuizProgress(currentIndex = hwQuiz.currentIndex) {
@@ -7514,46 +8150,78 @@ async function clearHwQuizProgressFromServer() {
   }
 }
 
-function nextHwQuestion() {
-  if (hwQuiz.finishing) return;
-  if (!hwQuiz.questions.length) {
-    finishHwQuiz();
-    return;
+let nextHwQuestionBusy = false;
+async function nextHwQuestion() {
+  if (hwQuiz.finishing || nextHwQuestionBusy) return;
+  nextHwQuestionBusy = true;
+  try {
+    const gen = hwFlowGen;
+    // Every earlier answer must reach the server before the next question (S7).
+    if (!hwQuiz.isPreview) {
+      const hint = document.getElementById("hwQuizHint");
+      if (!(await ensureOutboxDelivered(hint, () => gen === hwFlowGen))) return;
+      if (gen !== hwFlowGen || hwQuiz.finishing) return;
+    }
+    if (!hwQuiz.questions.length) {
+      finishHwQuiz();
+      return;
+    }
+    if (hwQuiz.currentIndex >= hwQuiz.questions.length - 1) {
+      hwQuiz.currentIndex = hwQuiz.questions.length;
+      finishHwQuiz();
+      return;
+    }
+    hwQuiz.currentIndex++;
+    autoSaveHwQuiz();
+    saveHwQuizProgressToServer();
+    showHwQuizQuestion();
+  } finally {
+    nextHwQuestionBusy = false;
   }
-  if (hwQuiz.currentIndex >= hwQuiz.questions.length - 1) {
-    hwQuiz.currentIndex = hwQuiz.questions.length;
-    finishHwQuiz();
-    return;
+}
+
+function showHwResultBasics(title, icon, correct, total, timeSpent) {
+  document.getElementById("hwQuizSection").style.display = "none";
+  document.getElementById("hwResultSection").style.display = "";
+  const acc = total > 0 ? Math.round(correct / total * 100) : 0;
+  document.getElementById("hwResultIcon").textContent = icon(acc);
+  document.getElementById("hwResultTitle").textContent = title(acc);
+  document.getElementById("hwResultStats").innerHTML = `正确率: <span>${correct}/${total} (${acc}%)</span> · 用时: <span>${formatHomeworkMinutes(timeSpent)}</span>`;
+  return acc;
+}
+
+function showHwSubmitError(message, allowRetry) {
+  const hint = document.getElementById("hwQuizHint");
+  if (!hint) return;
+  hint.innerHTML = `<div style="color:#9b2c2c;font-weight:700">${escapeHtml(message)}</div>`;
+  if (allowRetry) {
+    const btn = appendContinueButton(() => finishHwQuiz(), hint);
+    btn.textContent = "提交失败，点此重试";
+  } else {
+    const btn = appendContinueButton(() => hwBackToToday(), hint);
+    btn.textContent = "返回作业";
   }
-  hwQuiz.currentIndex++;
-  autoSaveHwQuiz();
-  saveHwQuizProgressToServer();
-  showHwQuizQuestion();
 }
 
 async function finishHwQuiz() {
   if (hwQuiz.finishing) return;
   hwQuiz.finishing = true;
   clearInterval(hwQuiz.timerInterval);
-  const timeSpent = Math.floor((Date.now() - hwQuiz.startTime) / 1000);
-  // Clear any saved progress since the quiz is now complete
-  try { localStorage.removeItem(`hwQuiz_saved_${hwQuiz.assignmentId}`); } catch(e) {}
+  cancelAutoAdvance();
+  const timeSpent = hwQuiz.submitTimeSpent || Math.floor((Date.now() - hwQuiz.startTime) / 1000);
+  hwQuiz.submitTimeSpent = timeSpent;
 
   // Preview mode: no server submission
   if (hwQuiz.isPreview) {
-    document.getElementById("hwQuizSection").style.display = "none";
-    document.getElementById("hwResultSection").style.display = "";
     const total = hwQuiz.questions.length;
     const correct = hwQuiz.correctCount;
-    const acc = Math.round(correct / total * 100);
-    document.getElementById("hwResultIcon").textContent = acc >= 80 ? "🎉" : "📖";
-    document.getElementById("hwResultTitle").textContent = "预习完成!";
-    document.getElementById("hwResultStats").innerHTML = `正确率: <span>${correct}/${total} (${acc}%)</span> · 用时: <span>${formatHomeworkMinutes(timeSpent)}</span>`;
+    showHwResultBasics(() => "预习完成!", acc => acc >= 80 ? "🎉" : "📖", correct, total, timeSpent);
+    document.getElementById("hwResultStats").innerHTML += `<br><span style="color:#718096">预习不计连击</span>`;
     const wrongDiv = document.getElementById("hwResultWrong");
     if (hwQuiz.wrongItems.length > 0) {
       wrongDiv.innerHTML = `<h4>需要复习 (${hwQuiz.wrongItems.length}个):</h4>
         <div class="hw-result-wrong-list">
-          ${hwQuiz.wrongItems.map(w => `<div class="hw-result-wrong-item"><span class="char">${w.character}</span> ${w.pinyin}</div>`).join("")}
+          ${hwQuiz.wrongItems.map(w => `<div class="hw-result-wrong-item"><span class="char">${escapeHtml(w.character)}</span> ${escapeHtml(w.pinyin)}</div>`).join("")}
         </div>`;
     } else {
       wrongDiv.innerHTML = `<div style="color:#38a169;font-weight:600;margin:12px 0">全部正确!</div>`;
@@ -7565,30 +8233,64 @@ async function finishHwQuiz() {
     return;
   }
 
-  const res = await fetch("/api/homework/submit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      assignment_id: hwQuiz.assignmentId,
-      total_questions: hwQuiz.totalOriginal || hwQuiz.questions.length,
-      correct_answers: hwQuiz.correctCount,
-      time_spent: timeSpent,
-      wrong_items: hwQuiz.wrongItems,
-    }),
-  });
-  const data = await res.json();
+  const gen = hwFlowGen;
+  const assignmentId = hwQuiz.assignmentId;
+  const hint = document.getElementById("hwQuizHint");
+  if (hint) hint.innerHTML = `<span style="color:#718096;font-weight:700">正在提交作业...</span>`;
+  // The server checks the answered attempts, so deliver every queued answer first.
+  if (!(await ensureOutboxDelivered(hint, () => gen === hwFlowGen))) {
+    hwQuiz.finishing = false;
+    return;
+  }
 
-  document.getElementById("hwQuizSection").style.display = "none";
-  document.getElementById("hwResultSection").style.display = "";
+  let res, data;
+  try {
+    res = await fetch("/api/homework/submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        assignment_id: assignmentId,
+        total_questions: hwQuiz.totalOriginal || hwQuiz.questions.length,
+        correct_answers: hwQuiz.correctCount,
+        time_spent: timeSpent,
+        wrong_items: hwQuiz.wrongItems,
+      }),
+    });
+    data = await res.json();
+  } catch (e) {
+    res = null;
+    data = null;
+  }
+  if (gen !== hwFlowGen) return;
+  if (!res || !data || res.status >= 500 || res.status === 429) {
+    // Keep local progress and the identical payload: the retry resubmits it (FE-14).
+    hwQuiz.finishing = false;
+    showHwSubmitError(res && res.status === 429 ? "提交太频繁，请稍后重试" : "网络中断，作业还没有提交", true);
+    return;
+  }
+  if (res.status === 401) {
+    hwQuiz.finishing = false;
+    showHwSubmitError("登录已过期，请重新登录后点重试", true);
+    handleSessionExpired();
+    return;
+  }
+  if (!res.ok || data.error) {
+    hwQuiz.finishing = false;
+    showHwSubmitError(data.error || "提交失败", false);
+    return;
+  }
+
+  // Submitted (or already submitted by an earlier request whose reply was lost).
+  hwQuiz.submitTimeSpent = 0;
+  try { localStorage.removeItem(`hwQuiz_saved_${assignmentId}`); } catch(e) {}
 
   const total = hwQuiz.totalOriginal;
   const correct = hwQuiz.correctCount;
-  const acc = Math.round(correct / total * 100);
-
-  document.getElementById("hwResultIcon").textContent = acc >= 80 ? "🎉" : acc >= 60 ? "💪" : "📚";
-  const resultTitle = acc >= 80 ? "太棒了!" : acc >= 60 ? "继续努力!" : "需要加油哦!";
-  document.getElementById("hwResultTitle").textContent = data.book_review_completed ? "该册已复习完" : (data.all_done ? "当天作业已完成" : resultTitle);
-  document.getElementById("hwResultStats").innerHTML = `正确率: <span>${correct}/${total} (${acc}%)</span> · 用时: <span>${formatHomeworkMinutes(timeSpent)}</span>`;
+  showHwResultBasics(
+    a => data.book_review_completed ? "该册已复习完" : (data.all_done ? "当天作业已完成" : (a >= 80 ? "太棒了!" : a >= 60 ? "继续努力!" : "需要加油哦!")),
+    a => a >= 80 ? "🎉" : a >= 60 ? "💪" : "📚",
+    correct, total, timeSpent,
+  );
 
   if (data.coins_earned > 0) {
     document.getElementById("hwResultStats").innerHTML += `<br>获得 <span>${data.coins_earned}</span> 金币!`;
@@ -7599,7 +8301,7 @@ async function finishHwQuiz() {
   if (hwQuiz.wrongItems.length > 0) {
     wrongDiv.innerHTML = `<h4>错题 (${hwQuiz.wrongItems.length}个):</h4>
       <div class="hw-result-wrong-list">
-        ${hwQuiz.wrongItems.map(w => `<div class="hw-result-wrong-item"><span class="char">${w.character}</span> ${w.pinyin}</div>`).join("")}
+        ${hwQuiz.wrongItems.map(w => `<div class="hw-result-wrong-item"><span class="char">${escapeHtml(w.character)}</span> ${escapeHtml(w.pinyin)}</div>`).join("")}
       </div>`;
   } else {
     wrongDiv.innerHTML = `<div style="color:#38a169;font-weight:600;margin:12px 0">全部正确! 太厉害了!</div>`;
@@ -7633,6 +8335,8 @@ async function finishHwQuiz() {
 }
 
 function backToPreviewModes() {
+  cancelAutoAdvance();
+  bumpHwFlowGen();
   clearInterval(hwQuiz.timerInterval);
   document.getElementById("hwQuizSection").style.display = "none";
   document.getElementById("hwTodaySection").style.display = "";
@@ -7648,6 +8352,7 @@ function backToPreviewModesFromResult() {
 async function confirmHwBackToList() {
   const isPreview = hwQuiz.isPreview;
   if (isPreview) {
+    pauseAutoAdvance();
     if (confirm("确定要退出预习吗？")) {
       clearInterval(hwQuiz.timerInterval);
       hwBackToToday();
@@ -7657,6 +8362,7 @@ async function confirmHwBackToList() {
   // Show save dialog for homework
   const choice = await showHwExitDialog();
   if (choice === 0) return; // cancelled
+  cancelAutoAdvance();
   await reportUnansweredHomeworkQuestion();
   clearInterval(hwQuiz.timerInterval);
   if (choice === 1) {
@@ -7674,7 +8380,7 @@ async function confirmHwBackToList() {
 async function confirmHwReviewBack() {
   const choice = await showHwExitDialog();
   if (choice === 0) return;
-  await reportUnansweredHomeworkQuestion();
+  cancelAutoAdvance();
   clearInterval(hwReview.timerInterval);
   if (choice === 1) {
     const timeElapsed = Math.floor((Date.now() - hwReview.startTime) / 1000);
@@ -7692,6 +8398,8 @@ async function confirmHwReviewBack() {
 }
 
 function showHwExitDialog() {
+  // A queued auto-next must not render the next question behind the dialog (FE-05).
+  pauseAutoAdvance();
   return new Promise(resolve => {
     const ctx = currentHomeworkQuestionContext();
     const total = activeHomeworkFlow === "review" ? (hwReview.questions || []).length : (hwQuiz.questions || []).length;
@@ -7715,6 +8423,7 @@ function showHwExitDialog() {
       <div style="display:flex;flex-direction:column;gap:10px">
         <button id="_hwExitSave" style="padding:10px;border:none;border-radius:10px;background:#667eea;color:#fff;font-size:15px;font-weight:600;cursor:pointer">${hasPendingQuestion ? '保存并退出（丢失连击）' : '保存进度并退出'}</button>
         <button id="_hwExitDiscard" style="padding:10px;border:none;border-radius:10px;background:#e53e3e;color:#fff;font-size:15px;font-weight:600;cursor:pointer">${hasPendingQuestion ? '不保存并退出（丢失连击）' : '不保存，直接退出'}</button>
+        ${activeHomeworkFlow === "homework" ? '<div style="font-size:12px;color:#a0aec0">重新开始时，已经做过的题不再计金币连击。</div>' : ''}
         <button id="_hwExitCancel" style="padding:10px;border:none;border-radius:10px;background:#e2e8f0;color:#4a5568;font-size:15px;font-weight:600;cursor:pointer">继续做作业</button>
       </div>`;
     overlay.appendChild(box);
@@ -7727,6 +8436,11 @@ function showHwExitDialog() {
 }
 
 function hwBackToToday() {
+  cancelAutoAdvance();
+  bumpHwFlowGen();
+  activeHomeworkFlow = "";
+  clearInterval(hwQuiz.timerInterval);
+  clearInterval(hwReview.timerInterval);
   document.getElementById("hwResultSection").style.display = "none";
   document.getElementById("hwQuizSection").style.display = "none";
   document.getElementById("hwReviewSection").style.display = "none";
@@ -7738,12 +8452,53 @@ function hwBackToToday() {
 // --- Review Quiz ---
 let hwReview = { items: [], questions: [], currentIndex: 0, correctCount: 0, wrongItems: [], startTime: null, timerInterval: null, answering: false, answeredCorrectly: new Set(), retryMap: {}, totalOriginal: 0, isVoluntary: false };
 
+// Server-issued 订正 questions (attempt_id, source=review: never counts).
+// Falls back to the locally built question if an item cannot be issued.
+async function issueReviewQuestions(questions) {
+  if (!questions.length) return questions;
+  try {
+    const res = await fetch("/api/review_questions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        items: questions.map(q => ({
+          character: q.display_char,
+          pinyin: q.display_pinyin,
+          words: q.word_hint || q._reviewItem?.words || "",
+          grade: q.grade || "",
+          mode: q.mode,
+        })),
+      }),
+    });
+    if (!res.ok) return questions;
+    const data = await res.json();
+    const issued = Array.isArray(data.questions) ? data.questions : [];
+    return questions.map((q, i) => {
+      const sq = issued[i];
+      if (!sq || sq.error || !sq.attempt_id || sq.mode !== q.mode) return q;
+      return Object.assign({}, q, sq, {
+        grade: q.grade,
+        _reviewItem: q._reviewItem,
+        // Keep the review item's own hints when the server has none.
+        word_hint: sq.word_hint || q.word_hint,
+        context_word: sq.context_word || q.context_word,
+        homophone_hint: sq.homophone_hint || q.homophone_hint,
+      });
+    });
+  } catch (e) {
+    return questions;
+  }
+}
+
 async function startHwReview() {
+  if (startHwReview.busy) return;
+  cancelAutoAdvance();
+  bumpHwFlowGen();
   hwQuiz.assignmentId = null;
   hwQuiz.isPreview = false;
   activeHomeworkFlow = "review";
   // Build review questions from hwReviewItems
-  const questions = [];
+  let questions = [];
   hwReviewItems.forEach(item => {
     if (item.mode === "char_to_pinyin" || item.mode === "pinyin_to_char" || item.mode === "listen_to_char" || item.mode === "pinyin_typing" || item.mode === "read_aloud") {
       // Recognition review uses the homework mode: show Hanzi, write pinyin.
@@ -7776,6 +8531,15 @@ async function startHwReview() {
 
   if (questions.length === 0) { hwBackToToday(); return; }
 
+  startHwReview.busy = true;
+  const gen = hwFlowGen;
+  try {
+    questions = await issueReviewQuestions(questions);
+  } finally {
+    startHwReview.busy = false;
+  }
+  if (gen !== hwFlowGen) return;
+
   // Shuffle
   for (let i = questions.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
@@ -7801,7 +8565,15 @@ async function startHwReview() {
       if (sr.currentIndex > 0 && sr.currentIndex < questions.length && sr.questions) {
         const resumeOk = confirm(`上次复习到第 ${sr.currentIndex}/${sr.questions.length} 题，是否继续？\n选"取消"将从头开始。`);
         if (resumeOk) {
-          hwReview.questions = sr.questions;
+          // Reuse this session's freshly issued attempts for the saved items.
+          const issuedByKey = new Map(questions.filter(q => q.attempt_id).map(q => [`${q.mode}#${clientAttemptItemKey(q)}`, q.attempt_id]));
+          hwReview.questions = sr.questions.map(q => {
+            const out = Object.assign({}, q);
+            delete out._reported;
+            const id = issuedByKey.get(`${out.mode}#${clientAttemptItemKey(out)}`);
+            if (id) out.attempt_id = id; else delete out.attempt_id;
+            return out;
+          });
           hwReview.totalOriginal = sr.totalOriginal || sr.questions.length;
           hwReview.currentIndex = sr.currentIndex;
           hwReview.correctCount = sr.correctCount || 0;
@@ -7833,7 +8605,7 @@ async function startHwReview() {
     document.getElementById("hwQuizTimer").textContent = `${String(Math.floor(s/60)).padStart(2,"0")}:${String(s%60).padStart(2,"0")}`;
   }, 1000);
 
-  await loadHwStreaks();
+  // 订正 review never changes the coin streak; the bar says so.
   setHwStreakType(questionStreakType(hwReview.questions[hwReview.currentIndex]));
   showHwReviewQuestion();
 }
@@ -7986,13 +8758,18 @@ function showHwReviewQuestion() {
   hwReview.answering = true;
 }
 
+function currentHwReviewQuestion() {
+  return hwReview.questions && hwReview.questions[hwReview.currentIndex];
+}
+
 function skipHwReviewQuestion() {
   if (!hwReview.answering || !hwReview.questions || !hwReview.questions.length) return;
   const q = hwReview.questions[hwReview.currentIndex];
   if (!q) return;
   hwReview.answering = false;
   disableQuestionControls("#hwQuizOptionsArea");
-  reportHwStreak(false, questionStreakType(q));
+  // 订正 review never counts: report in the background, reveal right away.
+  reportHwAnswer(q, { correct: false, skipped: true, answer: "" });
 
   const hint = document.getElementById("hwQuizHint");
   if (hint) {
@@ -8006,8 +8783,13 @@ function skipHwReviewQuestion() {
   }
 }
 
-async function submitHwReviewPinyin() {
-  if (!hwReview.answering) return;
+function submitHwReviewPinyin() {
+  const q = currentHwReviewQuestion();
+  if (!hwReview.answering || !q) return;
+  return withAnswerLock(q, () => submitHwReviewPinyinLocked(q));
+}
+
+async function submitHwReviewPinyinLocked(q) {
   const mode = localStorage.getItem("pinyin_input_mode") || "handwrite";
   if (mode === 'handwrite') {
     let anyStrokes = false;
@@ -8016,6 +8798,7 @@ async function submitHwReviewPinyin() {
     }
     if (!pinyinState.recognized && anyStrokes) {
       await recognizePinyin();
+      if (!hwReview.answering || currentHwReviewQuestion() !== q) return;
     }
   }
   const userInput = getHwPinyinAnswer();
@@ -8030,28 +8813,25 @@ async function submitHwReviewPinyin() {
     if (el) el.textContent = `拼音格式不对: ${invalidPinyin}。请把拼音写工整，或改用打字。`;
     return;
   }
-  const q = hwReview.questions[hwReview.currentIndex];
   const hint = document.getElementById("hwQuizHint");
   const qKey = `${q.question}_${q.mode}`;
   let isCorrect = pinyinAnswersMatch(userInput, q.answer, q, normalizePinyin);
   const btn = document.getElementById("pinyinSubmitBtn");
+  hwReview.answering = false;
+  disableQuestionControls("#hwQuizOptionsArea");
+  if (btn) btn.disabled = true;
+  reportHwAnswer(q, { correct: isCorrect, answer: userInput });
   if (isCorrect) {
-    hwReview.answering = false;
-    disableQuestionControls("#hwQuizOptionsArea");
-    if (btn) btn.disabled = true;
     if (!hwReview.answeredCorrectly.has(qKey)) {
       hwReview.correctCount++;
       hwReview.answeredCorrectly.add(qKey);
     }
-    reportHwStreak(true, questionStreakType(q));
     hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
     advanceOrWait(nextHwReviewQuestion, hint, feedbackDelay(q, 800));
   } else {
-    hwReview.answering = false;
-    disableQuestionControls("#hwQuizOptionsArea");
-    if (btn) btn.disabled = true;
-    reportHwStreak(false, questionStreakType(q));
-    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${userInput}
+    q._judgedWrong = true;
+    q._userAnswer = userInput;
+    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userInput)}
       ${correctAnswerFeedbackHTML(q)}
       <span style="color:#718096">${q.word_hint ? '<br>组词: ' + q.word_hint : ''}</span>`;
     waitForContinue(nextHwReviewQuestion, hint, 1600);
@@ -8066,31 +8846,37 @@ function hwReviewAnswer(selected) {
   const hint = document.getElementById("hwQuizHint");
   const isCorrect = selected === q.correct_index;
   const qKey = `${q.question}_${q.mode}`;
+  reportHwAnswer(q, { correct: isCorrect, answer: (q.options && q.options[selected]) || "" });
 
   if (isCorrect) {
     if (!hwReview.answeredCorrectly.has(qKey)) {
       hwReview.correctCount++;
       hwReview.answeredCorrectly.add(qKey);
     }
-    reportHwStreak(true, questionStreakType(q));
     hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span> ${q.word_hint ? '组词: ' + q.word_hint : ''}`;
     advanceOrWait(nextHwReviewQuestion, hint, feedbackDelay(q, 800));
   } else {
-    reportHwStreak(false, questionStreakType(q));
+    q._judgedWrong = true;
     hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 正确答案: <strong>${q.answer}</strong>
       ${q.word_hint ? '<br>组词: ' + q.word_hint : ''}`;
     waitForContinue(nextHwReviewQuestion, hint, feedbackDelay(q, 1600));
   }
 }
 
-async function submitHwReviewHandwrite() {
-  if (!hwReview.answering) return;
-  const q = hwReview.questions[hwReview.currentIndex];
+function submitHwReviewHandwrite() {
+  const q = currentHwReviewQuestion();
+  if (!hwReview.answering || !q) return;
+  return withAnswerLock(q, () => submitHwReviewHandwriteLocked(q));
+}
+
+async function submitHwReviewHandwriteLocked(q) {
   const hint = document.getElementById("hwQuizHint");
+  const stillCurrent = () => hwReview.answering && currentHwReviewQuestion() === q;
 
   // Auto-recognize if not yet recognized
   if (!hwQuizRecognizedResult && hwCanvasStrokes.length > 0) {
     await recognizeHwQuiz();
+    if (!stillCurrent()) return;
   }
   if (!hwQuizRecognizedResult) {
     const recEl = document.getElementById("hwQuizRecognized");
@@ -8117,27 +8903,32 @@ async function submitHwReviewHandwrite() {
       hwQuizRecognizedResult = '';
       return;
     }
+    if (!stillCurrent()) return;
     hwReview.answering = false;
     disableQuestionControls("#hwQuizOptionsArea");
     if (!hwReview.answeredCorrectly.has(qKey)) {
       hwReview.correctCount++;
       hwReview.answeredCorrectly.add(qKey);
     }
-    reportHwStreak(true, questionStreakType(q));
+    reportHwAnswer(q, { correct: true, answer: userInput });
     hint.innerHTML = `<span style="color:#38a169;font-weight:700">正确!</span>`;
     advanceOrWait(nextHwReviewQuestion, hint, 800);
   } else {
+    if (!stillCurrent()) return;
     hwReview.answering = false;
     disableQuestionControls("#hwQuizOptionsArea");
     hwQuizRecognizedResult = '';
-    reportHwStreak(false, questionStreakType(q));
-    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${userInput}
+    q._judgedWrong = true;
+    q._userAnswer = userInput;
+    reportHwAnswer(q, { correct: false, answer: userInput });
+    hint.innerHTML = `<span style="color:#e53e3e;font-weight:700">答错了!</span> 你写的: ${escapeHtml(userInput)}
       <br>正确答案: <strong style="font-size:24px">${q.answer}</strong>`;
     waitForContinue(nextHwReviewQuestion, hint, 1600);
   }
 }
 
 function nextHwReviewQuestion() {
+  if (activeHomeworkFlow !== "review" || !hwReview.questions || !hwReview.questions.length) return;
   hwReview.currentIndex++;
   if (hwReview.currentIndex >= hwReview.questions.length) {
     finishHwReview();
@@ -8148,6 +8939,7 @@ function nextHwReviewQuestion() {
 
 async function finishHwReview() {
   clearInterval(hwReview.timerInterval);
+  cancelAutoAdvance();
 
   // Only mark items as reviewed if the user actually answered them correctly
   // at least once — 跳过 (skip) counts as wrong and the item stays in 错题集.
@@ -8161,11 +8953,27 @@ async function finishHwReview() {
     return hwReview.answeredCorrectly.has(qKey);
   });
 
-  await fetch("/api/homework/review_submit", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ items: reviewedItems, delete_all: hwReview.isVoluntary }),
-  });
+  const hint = document.getElementById("hwQuizHint");
+  if (hint) hint.innerHTML = `<span style="color:#718096;font-weight:700">正在保存订正结果...</span>`;
+  let res = null;
+  try {
+    res = await fetch("/api/homework/review_submit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ items: reviewedItems, delete_all: hwReview.isVoluntary }),
+    });
+  } catch (e) {
+    res = null;
+  }
+  if (!res || !res.ok) {
+    // Keep the result so a retry sends the same items (FE-13).
+    if (hint) {
+      hint.innerHTML = `<div style="color:#9b2c2c;font-weight:700">${res && res.status === 401 ? "登录已过期，请重新登录后重试" : "网络中断，订正结果还没有保存"}</div>`;
+      appendContinueButton(() => finishHwReview(), hint).textContent = "重试";
+    }
+    return;
+  }
+  hwReview.questions = [];
 
   // All review items answered correctly — go directly to today's homework
   document.getElementById("hwQuizSection").style.display = "none";
@@ -8359,11 +9167,18 @@ async function recognizeHwQuiz2() {
   }
 }
 
-async function submitHwQuiz() {
-  if (!hwQuiz.answering) return;
+function submitHwQuiz() {
+  const q = currentHwQuizQuestion();
+  if (!hwQuiz.answering || !q) return;
+  return withAnswerLock(q, () => submitHwQuizLocked(q));
+}
+
+async function submitHwQuizLocked(lockedQ) {
+  const stillCurrent = () => hwQuiz.answering && currentHwQuizQuestion() === lockedQ;
   // Auto-recognize if not yet recognized
   if (!hwQuizRecognizedResult2 && hwCanvasStrokes.length > 0) {
     await recognizeHwQuiz2();
+    if (!stillCurrent()) return;
   }
   if (!hwQuizRecognizedResult2) {
     const recEl = document.getElementById("hwQuizRecognized2");
@@ -8406,9 +9221,9 @@ async function submitHwQuiz() {
       if (!strokeOk) return;
     }
   }
-  // Don't pre-disable the submit button — hwHandleHwAnswer disables it only
-  // on correct so the user can re-submit after a wrong answer.
-  hwHandleHwAnswer(hwQuizRecognizedResult2);
+  if (!stillCurrent()) return;
+  // hwHandleHwAnswer disables the controls once the answer is graded.
+  await hwHandleHwAnswer(hwQuizRecognizedResult2, lockedQ);
 }
 
 document.addEventListener("focusin", function(e) {
@@ -8441,6 +9256,8 @@ try {
 document.addEventListener("keydown", function(e) {
   if (e.key !== "Enter") return;
   if (e.defaultPrevented) return;
+  // A held Enter must not submit twice or skip the pause after an answer (FE-18).
+  if (e.repeat) { e.preventDefault(); return; }
   // Inputs with their own Enter handlers should finish their current submit first.
   if (e.target && ["TEXTAREA", "SELECT"].includes(e.target.tagName) && !e.target.disabled) return;
   // Click OK button if visible

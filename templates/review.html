@@ -716,9 +716,19 @@ function autoNextControlHTML() {
     </label>
   </div>`;
 }
+// One pending auto-next at a time; closing the quiz cancels it (FE-05).
+let reviewAdvanceTimer = null;
+function cancelReviewAdvance() {
+  if (reviewAdvanceTimer) clearTimeout(reviewAdvanceTimer);
+  reviewAdvanceTimer = null;
+}
 function advanceOrWait(nextFn, hintEl, delay) {
+  cancelReviewAdvance();
   if (isAutoNext()) {
-    setTimeout(nextFn, delay || 800);
+    reviewAdvanceTimer = setTimeout(() => {
+      reviewAdvanceTimer = null;
+      nextFn();
+    }, delay || 800);
   } else {
     const btn = document.createElement("button");
     btn.textContent = "继续";
@@ -730,6 +740,17 @@ function advanceOrWait(nextFn, hintEl, delay) {
     if (hintEl) hintEl.appendChild(btn);
     setTimeout(() => btn.focus(), 0);
   }
+}
+
+// Review questions carry a server attempt (source=review, never counts toward
+// the coin streak). Report the answer for the record; failures are harmless.
+function reportReviewAttempt(q, correct, answer) {
+  if (!q || !q.attempt_id) return;
+  fetch("/api/streak", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ attempt_id: q.attempt_id, correct: correct === true, answer: answer || "" }),
+  }).catch(() => {});
 }
 
 function feedbackDelay(q, base) {
@@ -920,18 +941,29 @@ async function loadReviewQuestion() {
   const box = document.getElementById("quizBox");
   box.innerHTML = '<div style="color:#a0aec0;padding:24px">加载中...</div>';
 
-  const res = await fetch("/api/review_question", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      character: item.character,
-      pinyin: item.pinyin,
-      words: item.words || "",
-      grade: item.grade,
-      mode: item.mode,
-    }),
-  });
-  const q = await res.json();
+  let res, q;
+  try {
+    res = await fetch("/api/review_question", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        character: item.character,
+        pinyin: item.pinyin,
+        words: item.words || "",
+        grade: item.grade,
+        mode: item.mode,
+      }),
+    });
+    q = await res.json();
+  } catch (e) {
+    q = null;
+  }
+  if (!q || !res || res.status >= 500 || res.status === 401) {
+    const loginExpired = res && res.status === 401;
+    box.innerHTML = `<div style="color:#975a16;font-weight:700;padding:24px">${loginExpired ? "登录已过期，请回到主页重新登录" : "网络中断，连上网络后继续"}</div>
+      <button class="quiz-close" onclick="${loginExpired ? "location.href='/'" : "loadReviewQuestion()"}">${loginExpired ? "去登录" : "重试"}</button>`;
+    return;
+  }
 
   if (q.error) {
     reviewIndex++;
@@ -966,6 +998,7 @@ function renderReviewQuestion(q, item) {
     pyInput.addEventListener("keydown", e => {
       if (e.key === "Enter") {
         e.preventDefault();
+        if (e.repeat) return;
         checkPinyinTyping(document.querySelector(".dictation-submit"));
       }
     });
@@ -1482,7 +1515,19 @@ async function recognizeReviewCanvas() {
   }
 }
 
+let reviewHandwritingBusy = false;
 async function checkReviewHandwriting(btn) {
+  // Submit lock across the recognition await (FE-04): grade once per question.
+  if (reviewHandwritingBusy || (btn && btn.disabled)) return;
+  reviewHandwritingBusy = true;
+  try {
+    await checkReviewHandwritingLocked(btn);
+  } finally {
+    reviewHandwritingBusy = false;
+  }
+}
+
+async function checkReviewHandwritingLocked(btn) {
   const box = document.getElementById("quizBox");
   const q = box._question || {};
   const answer = box._answer;
@@ -1511,7 +1556,9 @@ async function checkReviewHandwriting(btn) {
       return;
     }
   }
+  if (box._question && box._question !== q) return;
   btn.disabled = true;
+  reportReviewAttempt(q, reviewRecognizedText === answer, reviewRecognizedText);
   if (reviewRecognizedText === answer) {
     reviewCorrect++;
     hint.innerHTML = `<div class="dictation-result correct">${answer} ✓</div>`;
@@ -1538,6 +1585,7 @@ async function checkPinyinTyping(btn) {
   btn.disabled = true;
   input.disabled = true;
 
+  reportReviewAttempt(q, normalizePinyin(userAnswer) === normalizePinyin(answer), userAnswer);
   if (normalizePinyin(userAnswer) === normalizePinyin(answer)) {
     reviewCorrect++;
     hint.innerHTML = `<div class="dictation-result correct">${answer} ✓</div>${q.word_hint ? `<div>组词: ${esc(q.word_hint)}</div>` : ""}`;
@@ -1573,11 +1621,13 @@ function renderLegacyChoiceQuestion(q, item) {
     input.addEventListener("keydown", e => {
       if (e.key === "Enter") {
         e.preventDefault();
+        if (e.repeat) return;
         checkDictation(document.querySelector(".dictation-submit"));
       }
     });
     box._answer = q.answer;
     box._item = item;
+    box._question = q;
     return;
   }
 
@@ -1625,8 +1675,10 @@ async function markReviewed(item) {
 }
 
 async function handleReviewAnswer(btn, idx, q, item) {
+  if (btn.disabled) return;
   const allBtns = document.querySelectorAll(".quiz-opt");
   allBtns.forEach(b => b.disabled = true);
+  reportReviewAttempt(q, idx === q.correct_index, q.options[idx]);
 
   if (idx === q.correct_index) {
     btn.classList.add("correct");
@@ -1658,6 +1710,7 @@ async function checkDictation(btn) {
 
   btn.disabled = true;
   input.disabled = true;
+  reportReviewAttempt(box._question, userAnswer === answer, userAnswer);
 
   const hint = document.getElementById("quizHint");
   if (userAnswer === answer) {
@@ -1696,6 +1749,8 @@ async function restartReview() {
 }
 
 function closeQuiz() {
+  cancelReviewAdvance();
+  reviewIndex = reviewQueue.length;
   document.getElementById("quizOverlay").classList.remove("active");
   if (ttsAudio) { ttsAudio.pause(); }
   loadWrongAnswers();
@@ -1704,6 +1759,8 @@ function closeQuiz() {
 document.addEventListener("keydown", event => {
   if (event.key !== "Enter") return;
   if (event.defaultPrevented) return;
+  // A held Enter must not submit twice or skip the pause (FE-18).
+  if (event.repeat) { event.preventDefault(); return; }
   if (event.target && ["TEXTAREA", "SELECT"].includes(event.target.tagName) && !event.target.disabled) return;
   const okButtons = Array.from(document.querySelectorAll(".ok-btn"))
     .filter(btn => !btn.disabled && btn.offsetParent !== null);

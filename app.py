@@ -23,6 +23,7 @@ import json
 import os
 import random
 import re
+import secrets
 import atexit
 import smtplib
 import socket
@@ -31,10 +32,61 @@ from functools import lru_cache
 import psycopg
 import psycopg.sql
 from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
 import urllib.request
 from datetime import date, datetime, timedelta
+from datetime import time as dt_time
 from decimal import Decimal
 from email.message import EmailMessage
+from contextlib import contextmanager
+import time as _time_mod
+import unicodedata
+from zoneinfo import ZoneInfo
+
+# --- App-local time zone ("homework day" boundaries, daily de-dup) ---
+# The family is in US Eastern; the server (EC2) runs in UTC. Every "today"
+# must use this zone, not the host's local date.
+APP_TZ_NAME = (os.environ.get("APP_TZ") or "America/New_York").strip()
+if not re.fullmatch(r"[A-Za-z0-9_+\-/]+", APP_TZ_NAME):
+    APP_TZ_NAME = "America/New_York"
+try:
+    APP_TZ = ZoneInfo(APP_TZ_NAME)
+except Exception:
+    APP_TZ_NAME = "America/New_York"
+    APP_TZ = ZoneInfo(APP_TZ_NAME)
+
+
+def _now():
+    """Timezone-aware current time in APP_TZ."""
+    return datetime.now(APP_TZ)
+
+
+def _today():
+    """The app-local calendar date (APP_TZ)."""
+    return _now().date()
+
+
+def _today_str():
+    return _today().isoformat()
+
+
+def _local_day_bounds(day=None):
+    """Return tz-aware [start, end) datetimes of an APP_TZ calendar day."""
+    day = day or _today()
+    start = datetime.combine(day, dt_time.min, tzinfo=APP_TZ)
+    end = datetime.combine(day + timedelta(days=1), dt_time.min, tzinfo=APP_TZ)
+    return start, end
+
+
+def _local_date_sql(column):
+    """SQL expression: APP_TZ calendar date of a TIMESTAMP (without tz) column.
+
+    TIMESTAMP columns are filled by CURRENT_TIMESTAMP, i.e. stored as wall
+    time of the DB session TimeZone (UTC on the server). Convert from that
+    zone to APP_TZ before taking the date. APP_TZ_NAME is validated above.
+    """
+    return (f"(({column} AT TIME ZONE current_setting('TimeZone')) "
+            f"AT TIME ZONE '{APP_TZ_NAME}')::date")
 
 # Hard-coded admin destination for contact-us messages (per product spec).
 ADMIN_CONTACT_EMAIL = "jinhuanjoy@gmail.com"
@@ -996,6 +1048,13 @@ app.secret_key = _secret
 app.config["SESSION_PERMANENT"] = True
 app.config["PERMANENT_SESSION_LIFETIME"] = timedelta(days=30)
 
+# Behind nginx, trust exactly one X-Forwarded-For hop so request.remote_addr
+# (used by the IP rate limits) is the real client. Only enable this when a
+# proxy that overwrites the header sits in front of the app.
+if os.environ.get("TRUST_PROXY", "").strip() == "1":
+    from werkzeug.middleware.proxy_fix import ProxyFix
+    app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
+
 ADMIN_PASSWORD_HASH = os.environ.get("ADMIN_PASSWORD_HASH", "")
 _legacy_admin_pw = os.environ.get("ADMIN_PASSWORD", "")
 if not ADMIN_PASSWORD_HASH and not _legacy_admin_pw:
@@ -1111,9 +1170,17 @@ def csrf_protect():
 # --- Rate limiting ---
 _rate_limit_store: dict = {}  # key -> (count, window_start)
 
+_RATE_LIMIT_MAX_KEYS = 20000
+
+
 def _rate_limited(key: str, max_requests: int, window_seconds: int) -> bool:
     """Simple in-process rate limiter. Returns True if over limit."""
     now = datetime.now().timestamp()
+    if len(_rate_limit_store) > _RATE_LIMIT_MAX_KEYS:
+        # Prune stale windows so the dict cannot grow without bound.
+        for k, (_c, start) in list(_rate_limit_store.items()):
+            if now - start > 3600:
+                _rate_limit_store.pop(k, None)
     entry = _rate_limit_store.get(key)
     if entry is None or now - entry[1] > window_seconds:
         _rate_limit_store[key] = (1, now)
@@ -1123,6 +1190,48 @@ def _rate_limited(key: str, max_requests: int, window_seconds: int) -> bool:
         return True
     _rate_limit_store[key] = (count + 1, start)
     return False
+
+
+def _client_ip() -> str:
+    """Client IP. Behind nginx set TRUST_PROXY=1 so ProxyFix fills this from
+    X-Forwarded-For; otherwise every client would look like 127.0.0.1."""
+    return request.remote_addr or "unknown"
+
+
+def _rate_key(name: str) -> str:
+    """Rate-limit key: the logged-in child (or parent session) when known,
+    else the client IP."""
+    uid = session.get("user_id")
+    if uid:
+        return f"{name}:u{uid}"
+    puid = session.get("parent_user_id")
+    if puid:
+        return f"{name}:p{puid}"
+    return f"{name}:ip{_client_ip()}"
+
+
+def _admin_password_rate_limited() -> bool:
+    """Shared limiter for every endpoint that checks the admin password."""
+    return _rate_limited(f"admin_pw:{_client_ip()}", 10, 300)
+
+
+ADMIN_SESSION_SECONDS = 2 * 60 * 60
+
+
+def _is_admin() -> bool:
+    """Admin rights expire 2 hours after the admin password was entered, so an
+    admin login on the child's tablet does not live in the 30-day cookie."""
+    if not session.get("is_admin"):
+        return False
+    try:
+        admin_at = float(session.get("admin_at") or 0)
+    except (TypeError, ValueError):
+        admin_at = 0
+    if not admin_at or _time_mod.time() - admin_at > ADMIN_SESSION_SECONDS or admin_at > _time_mod.time() + 60:
+        session.pop("is_admin", None)
+        session.pop("admin_at", None)
+        return False
+    return True
 
 
 MODE_LABELS = {
@@ -1204,7 +1313,7 @@ def _insert_wrong_event(db, user_id, item, *, source, source_id=None, source_dat
     payload = _wrong_item_payload(item, fallback_grade=fallback_grade, fallback_mode=fallback_mode)
     if not payload["character"] and not payload["question"]:
         return
-    source_date = _string_value(source_date or date.today().isoformat())
+    source_date = _string_value(source_date or _today_str())
     if isinstance(created_at, str):
         try:
             created_at = datetime.fromisoformat(created_at)
@@ -1281,17 +1390,21 @@ def _backfill_wrong_answer_events(db):
             )
 
     rows = db.execute(
-        """SELECT id, user_id, character, pinyin, words, grade, mode, created_at
+        f"""SELECT id, user_id, character, pinyin, words, grade, mode, created_at,
+                  {_local_date_sql('created_at')} AS local_date
            FROM wrong_answers"""
     ).fetchall()
     for row in rows:
-        source_date = row["created_at"].date().isoformat() if hasattr(row["created_at"], "date") else str(row["created_at"])[:10]
+        server_date = row["created_at"].date().isoformat() if hasattr(row["created_at"], "date") else str(row["created_at"])[:10]
+        # Homework events use the APP_TZ date; older events used the server
+        # date. Match either so a time-zone change cannot duplicate events.
+        source_date = str(row["local_date"]) if row.get("local_date") else server_date
         exists = db.execute(
             """SELECT 1 FROM wrong_answer_events
-               WHERE user_id = %s AND source_date = %s
+               WHERE user_id = %s AND source_date IN (%s, %s)
                  AND character = %s AND mode = %s
                LIMIT 1""",
-            (row["user_id"], source_date, row["character"], row["mode"]),
+            (row["user_id"], source_date, server_date, row["character"], row["mode"]),
         ).fetchone()
         if exists:
             continue
@@ -1695,6 +1808,48 @@ def init_db():
     if not _col_exists("game_usage_records", "void_reason"):
         db.execute("ALTER TABLE game_usage_records ADD COLUMN void_reason TEXT NOT NULL DEFAULT ''")
     db.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_game_usage_exchange ON game_usage_records(source_exchange_id) WHERE source_exchange_id IS NOT NULL")
+    # Server-issued question attempts: every counted answer must settle one
+    # of these rows exactly once (anti-replay, anti-race, server judging).
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS question_attempts (
+            id BIGSERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+            answered_at TIMESTAMPTZ,
+            source TEXT NOT NULL DEFAULT 'game',
+            assignment_id INTEGER,
+            question_index INTEGER,
+            grade TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT '',
+            streak_type TEXT NOT NULL DEFAULT 'recognition',
+            item_key TEXT NOT NULL DEFAULT '',
+            expected JSONB,
+            status TEXT NOT NULL DEFAULT 'issued',
+            user_answer TEXT,
+            client_correct BOOLEAN,
+            server_correct BOOLEAN,
+            coin_eligible BOOLEAN,
+            streak_effect TEXT,
+            streak_before INTEGER,
+            streak_after INTEGER,
+            awarded_before INTEGER,
+            note TEXT,
+            corrected BOOLEAN NOT NULL DEFAULT FALSE,
+            meta JSONB NOT NULL DEFAULT '{}'::jsonb,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        )
+    """)
+    db.execute("ALTER TABLE question_attempts ADD COLUMN IF NOT EXISTS meta JSONB NOT NULL DEFAULT '{}'::jsonb")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_qa_user_issued ON question_attempts(user_id) WHERE status = 'issued'")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_qa_user_item ON question_attempts(user_id, streak_type, item_key, answered_at)")
+    db.execute("CREATE INDEX IF NOT EXISTS idx_qa_assignment ON question_attempts(assignment_id)")
+    # Free-play/preview/review attempts that were never answered are useless
+    # after a few days; homework attempts live as long as their assignment.
+    db.execute(
+        """DELETE FROM question_attempts
+           WHERE status = 'issued' AND source IN ('game', 'preview', 'review')
+             AND created_at < now() - interval '3 days'"""
+    )
     _backfill_wrong_answer_events(db)
     _backfill_exchange_records(db)
     _seed_linky_game_usage_records(db)
@@ -2150,7 +2305,7 @@ def index():
 
 @app.route("/api/register", methods=["POST"])
 def register():
-    if _rate_limited(f"register:{request.remote_addr}", 5, 60):
+    if _rate_limited(f"register:{_client_ip()}", 5, 60):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     data = request.get_json()
@@ -2182,7 +2337,7 @@ def register():
 
 @app.route("/api/login", methods=["POST"])
 def login():
-    if _rate_limited(f"login:{request.remote_addr}", 10, 60):
+    if _rate_limited(f"login:{_client_ip()}", 10, 60):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     data = request.get_json()
@@ -2340,6 +2495,8 @@ def user_set_email():
     """Set or update the logged-in user's recovery email. Requires current login password."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
+    if _rate_limited(_rate_key("set_email"), 10, 300):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     data = request.get_json(force=True, silent=True) or {}
     email = (data.get("email") or "").strip()
     current_pw = data.get("current_password") or ""
@@ -2347,11 +2504,19 @@ def user_set_email():
         return jsonify({"error": "请输入有效的邮箱地址"}), 400
     db = get_db()
     row = db.execute(
-        "SELECT password_hash FROM users WHERE id = %s",
+        "SELECT password_hash, parent_password_hash FROM users WHERE id = %s",
         (session["user_id"],),
     ).fetchone()
     if not row or not verify_password(current_pw, row["password_hash"]):
         return jsonify({"error": "当前登录密码错误"}), 403
+    # Once a parent password exists, the recovery email is a parent decision.
+    if row["parent_password_hash"]:
+        parent_pw = data.get("parent_password") or ""
+        if not parent_pw or not verify_password(parent_pw, row["parent_password_hash"]):
+            return jsonify({
+                "error": "已设置家长密码，修改找回邮箱需要输入家长密码",
+                "needs_parent_password": True,
+            }), 403
     db.execute("UPDATE users SET email = %s WHERE id = %s", (email, session["user_id"]))
     db.commit()
     return jsonify({"ok": True, "email_masked": _mask_email(email)})
@@ -2364,7 +2529,7 @@ def user_send_reset_code():
     For "login" target the user does NOT need to be logged in (this is the
     forgot-password flow); username + email-on-record must match.
     """
-    if _rate_limited(f"send_reset_code:{request.remote_addr}", 5, 300):
+    if _rate_limited(f"send_reset_code:{_client_ip()}", 5, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     data = request.get_json(force=True, silent=True) or {}
     target = data.get("target") or ""
@@ -2405,7 +2570,7 @@ def user_change_password():
       username: required only for forgot-login (mode=code, target=login, no session)
       new_password: the new login password (4+ chars)
     """
-    if _rate_limited(f"change_pw:{request.remote_addr}", 10, 300):
+    if _rate_limited(_rate_key("change_pw"), 10, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     data = request.get_json(force=True, silent=True) or {}
     target = data.get("target") or ""
@@ -2454,7 +2619,7 @@ def user_change_password():
 
 @app.route("/api/parent/login", methods=["POST"])
 def parent_login():
-    if _rate_limited(f"parent_login:{request.remote_addr}", 10, 60):
+    if _rate_limited(f"parent_login:{_client_ip()}", 10, 60):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     data = request.get_json(force=True, silent=True) or {}
     username = (data.get("username") or "").strip()
@@ -2492,7 +2657,7 @@ def parent_set_password():
     This verifies the child account's login password, so the parent password
     setup no longer depends on the child already being logged in elsewhere.
     """
-    if _rate_limited(f"parent_set_password:{request.remote_addr}", 10, 300):
+    if _rate_limited(f"parent_set_password:{_client_ip()}", 10, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     data = request.get_json(force=True, silent=True) or {}
@@ -2509,6 +2674,19 @@ def parent_set_password():
     user = db.execute("SELECT * FROM users WHERE username = %s", (username,)).fetchone()
     if not user or not verify_password(child_password, user["password_hash"]):
         return jsonify({"error": "孩子用户名或登录密码错误"}), 401
+    # The child knows his own login password, so it may only be used for the
+    # first-time setup. Replacing an existing parent password needs the
+    # current parent password (forgotten: the administrator resets it).
+    if user["parent_password_hash"]:
+        current_parent_pw = data.get("current_parent_password") or ""
+        if not current_parent_pw:
+            return jsonify({
+                "error": "已设置家长密码。修改需要输入原家长密码；忘记了请联系管理员重置",
+                "has_parent_password": True,
+                "needs_current_parent_password": True,
+            }), 403
+        if not verify_password(current_parent_pw, user["parent_password_hash"]):
+            return jsonify({"error": "原家长密码错误", "needs_current_parent_password": True}), 403
 
     _migrate_password_if_needed(db, user["id"], child_password, user["password_hash"])
     db.execute(
@@ -2522,7 +2700,7 @@ def parent_set_password():
 @app.route("/api/parent/change_password", methods=["POST"])
 def parent_change_password():
     """Change or clear the parent password while logged in as parent."""
-    if _rate_limited(f"parent_change_password:{request.remote_addr}", 10, 300):
+    if _rate_limited(_rate_key("parent_change_password"), 10, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     uid = _current_parent_user_id()
@@ -2616,7 +2794,7 @@ def parent_overview():
     plan_infos = [_homework_plan_info(p) for p in _active_homework_plans(db, uid)]
     plan_dict = plan_infos[0] if plan_infos else None
 
-    today = date.today().isoformat()
+    today = _today_str()
     today_assignments = db.execute(
         """SELECT id, type, grade, lesson_num, mode, status,
                   total_questions, correct_answers, time_spent
@@ -2643,7 +2821,7 @@ def parent_overview():
                       ELSE 2
                     END,
                     type, id""",
-        (uid, (date.today() - timedelta(days=14)).isoformat()),
+        (uid, (_today() - timedelta(days=14)).isoformat()),
     ).fetchall()
 
     wrong_count_row = db.execute(
@@ -2693,8 +2871,11 @@ def parent_set_plan():
     grade = data.get("grade", "")
     rec_grade = data.get("recognition_grade") or grade
     wrt_grade = data.get("writing_grade") or grade
-    rec_lesson = int(data.get("recognition_lesson", 1) or 1)
-    wrt_lesson = int(data.get("writing_lesson", 1) or 1)
+    try:
+        rec_lesson = int(data.get("recognition_lesson", 1) or 1)
+        wrt_lesson = int(data.get("writing_lesson", 1) or 1)
+    except (TypeError, ValueError):
+        return jsonify({"error": "课号无效"}), 400
     mode = data.get("mode", "by_lesson")
     if mode not in ("by_lesson", "book_review"):
         mode = "by_lesson"
@@ -2704,29 +2885,35 @@ def parent_set_plan():
         if not (1 <= rec_lesson <= BOOK_REVIEW_DAYS and 1 <= wrt_lesson <= BOOK_REVIEW_DAYS):
             return jsonify({"error": f"分册复习天数需在 1-{BOOK_REVIEW_DAYS} 之间"}), 400
     else:
-        total_lessons = len(HOMEWORK_LESSONS.get(grade, {}))
-        if not (1 <= rec_lesson <= total_lessons and 1 <= wrt_lesson <= total_lessons):
-            return jsonify({"error": f"{grade} 共 {total_lessons} 课，课号需在 1-{total_lessons} 之间"}), 400
+        # Each homework type is validated against its own book.
+        for type_grade, type_lesson in ((rec_grade, rec_lesson), (wrt_grade, wrt_lesson)):
+            if type_grade not in HOMEWORK_LESSONS:
+                return jsonify({"error": "年级无效"}), 400
+            total_lessons = len(HOMEWORK_LESSONS.get(type_grade, {}))
+            if not (1 <= type_lesson <= total_lessons):
+                return jsonify({"error": f"{type_grade} 共 {total_lessons} 课，课号需在 1-{total_lessons} 之间"}), 400
 
     db = get_db()
-    # Keep one active plan per mode, so by-lesson homework and book review
-    # can coexist without overwriting each other.
-    db.execute("UPDATE homework_plans SET active = 0 WHERE user_id = %s AND mode = %s", (uid, mode))
-    # Insert new plan
-    db.execute(
-        """INSERT INTO homework_plans
-                (user_id, grade, recognition_grade, writing_grade,
-                 recognition_lesson, writing_lesson, mode, active)
-           VALUES (%s, %s, %s, %s, %s, %s, %s, 1)""",
-        (uid, grade, rec_grade, wrt_grade, rec_lesson, wrt_lesson, mode),
-    )
-    # Clear today's pending assignments so new plan takes effect immediately
-    today = date.today().isoformat()
-    db.execute(
-        "DELETE FROM daily_assignments WHERE user_id = %s AND date = %s AND status = 'pending' AND mode = %s",
-        (uid, today, mode),
-    )
-    db.commit()
+    with _user_homework_lock(db, uid):
+        # Keep one active plan per mode, so by-lesson homework and book review
+        # can coexist without overwriting each other.
+        db.execute("UPDATE homework_plans SET active = 0 WHERE user_id = %s AND mode = %s", (uid, mode))
+        # Insert new plan
+        db.execute(
+            """INSERT INTO homework_plans
+                    (user_id, grade, recognition_grade, writing_grade,
+                     recognition_lesson, writing_lesson, mode, active)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 1)""",
+            (uid, grade, rec_grade, wrt_grade, rec_lesson, wrt_lesson, mode),
+        )
+        # Clear pending assignments of this mode (today's and carried-over
+        # ones) so the new plan takes effect immediately.
+        today = _today_str()
+        db.execute(
+            "DELETE FROM daily_assignments WHERE user_id = %s AND date <= %s AND status = 'pending' AND mode = %s",
+            (uid, today, mode),
+        )
+        db.commit()
     return jsonify({"ok": True})
 
 
@@ -2883,7 +3070,7 @@ def _looks_like_email(s: str) -> bool:
 
 def _generate_reset_code() -> str:
     """Generate a 6-digit numeric code."""
-    return f"{random.randint(0, 999999):06d}"
+    return f"{secrets.randbelow(1000000):06d}"
 
 
 def _hash_reset_code(code: str) -> str:
@@ -2952,7 +3139,7 @@ def contact_page():
 @app.route("/api/contact", methods=["POST"])
 def contact_api():
     """Accept a contact-us message. Non-logged-in users can submit too."""
-    if _rate_limited(f"contact:{request.remote_addr}", 5, 300):
+    if _rate_limited(_rate_key("contact"), 5, 300):
         return jsonify({"error": "提交过于频繁，请稍后再试"}), 429
 
     data = request.get_json(force=True, silent=True) or {}
@@ -2998,7 +3185,7 @@ def contact_api():
 
 @app.route("/api/admin/messages")
 def admin_messages():
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
     db = get_db()
     rows = db.execute(
@@ -3018,7 +3205,7 @@ def admin_messages():
 
 @app.route("/api/admin/messages/<int:message_id>/image")
 def admin_message_image(message_id):
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
     db = get_db()
     row = db.execute(
@@ -3050,24 +3237,52 @@ def scores_api():
         data = request.get_json(force=True, silent=True)
         if not data:
             return jsonify({"error": "无效的请求数据"}), 400
-        grade = data.get("grade", "")
-        mode = data.get("mode", "")
-        score = data.get("score", 0)
-        combo_max = data.get("combo_max", 0)
-        total_questions = data.get("total_questions", 0)
-        correct_answers = data.get("correct_answers", 0)
+        if not isinstance(data, dict):
+            return jsonify({"error": "无效的请求数据"}), 400
+        if _rate_limited(f"scores:{session['user_id']}", 60, 600):
+            return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+        grade = _string_value(data.get("grade", ""))[:20]
+        mode = _string_value(data.get("mode", ""))[:40]
+        try:
+            score = int(data.get("score", 0) or 0)
+            combo_max = int(data.get("combo_max", 0) or 0)
+            total_questions = int(data.get("total_questions", 0) or 0)
+            correct_answers = int(data.get("correct_answers", 0) or 0)
+        except (TypeError, ValueError):
+            return jsonify({"error": "无效分数"}), 400
 
-        if not isinstance(score, int) or score < 0:
+        if score < 0:
             return jsonify({"error": "无效分数"}), 400
         if total_questions <= 0:
             return jsonify({"ok": True})
 
         db = get_db()
+        # The leaderboard sums these rows, so clamp them to what the server
+        # has seen: correct answers are bounded by correctly settled free-play
+        # attempts in the last 24 h that earlier score rows haven't used yet,
+        # and a correct answer is worth at most 30 points (10 + 2 x combo<=10).
+        total_questions = min(total_questions, 500)
+        seen_row = db.execute(
+            """SELECT COUNT(*) AS cnt, MIN(answered_at) AS first_at FROM question_attempts
+               WHERE user_id = %s AND source = 'game' AND status = 'correct'
+                 AND answered_at > now() - interval '24 hours'""",
+            (session["user_id"],),
+        ).fetchone()
+        seen = seen_row["cnt"]
+        used = db.execute(
+            """SELECT COALESCE(SUM(correct_answers), 0) AS cnt FROM scores
+               WHERE user_id = %s
+                 AND (created_at AT TIME ZONE current_setting('TimeZone')) >= COALESCE(%s, now())""",
+            (session["user_id"], seen_row["first_at"]),
+        ).fetchone()["cnt"]
+        correct_answers = max(0, min(correct_answers, total_questions, int(seen) - int(used)))
+        score = min(score, 30 * correct_answers)
+        combo_max = max(0, min(combo_max, correct_answers))
         score_row = db.execute(
-            """INSERT INTO scores
+            f"""INSERT INTO scores
                (user_id, grade, mode, score, combo_max, total_questions, correct_answers)
                VALUES (%s, %s, %s, %s, %s, %s, %s)
-               RETURNING id, DATE(created_at) as source_date, created_at""",
+               RETURNING id, {_local_date_sql('created_at')} as source_date, created_at""",
             (session["user_id"], grade, mode, score, combo_max, total_questions, correct_answers),
         ).fetchone()
         wrong_items = data.get("wrong_items", [])
@@ -3095,12 +3310,12 @@ def scores_api():
     db = get_db()
     # Combine game scores and homework scores by date
     game_rows = db.execute(
-        """SELECT DATE(created_at) as date,
+        f"""SELECT {_local_date_sql('created_at')} as date,
                   SUM(total_questions) as total_questions,
                   SUM(correct_answers) as correct_answers,
                   SUM(score) as score
            FROM scores WHERE user_id = %s
-           GROUP BY DATE(created_at)""",
+           GROUP BY 1""",
         (session["user_id"],),
     ).fetchall()
     hw_rows = db.execute(
@@ -3247,83 +3462,144 @@ def recognition_report_api():
     return jsonify({"ok": True, "email_sent": ok})
 
 
+CORRECTION_WINDOW_HOURS = 24
+
+
 @app.route("/api/recognition/correct", methods=["POST"])
 def recognition_correct_api():
-    """Admin-authorized correction for a recognition error during homework."""
+    """Admin-authorized correction of a mis-recognised answer.
+
+    Body: {attempt_id, admin_password}. Only the user's own attempt, answered
+    within 24 h and not corrected before. If that answer reset the streak it
+    must be the most recent reset of that streak type; the streak is then
+    restored from server records (streak_before + 1 + streak gained since),
+    paying only the milestones not paid yet. Client streak numbers are ignored.
+    """
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
-    if _rate_limited(f"recognition_correct:{session['user_id']}", 10, 300):
+    user_id = session["user_id"]
+    if _rate_limited(f"recognition_correct:{user_id}", 10, 300) or _admin_password_rate_limited():
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
-    data = request.get_json(force=True, silent=True) or {}
-    if not _verify_admin_password(data.get("admin_password", "")):
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    if not _verify_admin_password(_string_value(data.get("admin_password", ""))):
         return jsonify({"error": "管理员密码错误"}), 401
-
-    mode = data.get("mode", "")
-    streak_col, awarded_col, is_writing = _streak_columns_for_mode(mode)
-    try:
-        previous_streak = max(0, int(data.get("previous_streak") or 0))
-        previous_awarded = max(0, int(data.get("previous_awarded") or 0))
-    except (TypeError, ValueError):
-        return jsonify({"error": "连击数据无效"}), 400
-    target_streak = previous_streak + 1
-    restore_streak = data.get("restore_streak", True) is not False
+    attempt_id = _parse_attempt_id(data.get("attempt_id"))
+    if not attempt_id:
+        return jsonify({"error": STALE_CLIENT_MESSAGE}), 400
 
     db = get_db()
     user = db.execute(
-        psycopg.sql.SQL("SELECT coins, {streak}, {awarded} FROM users WHERE id = %s").format(
-            streak=psycopg.sql.Identifier(streak_col),
-            awarded=psycopg.sql.Identifier(awarded_col),
-        ),
-        (session["user_id"],),
+        """SELECT id, coins, recognition_streak, writing_streak,
+                  recognition_coins_awarded, writing_coins_awarded
+           FROM users WHERE id = %s FOR UPDATE""",
+        (user_id,),
     ).fetchone()
     if not user:
+        db.rollback()
         return jsonify({"error": "用户不存在"}), 404
+    att = db.execute(
+        "SELECT * FROM question_attempts WHERE id = %s AND user_id = %s FOR UPDATE",
+        (attempt_id, user_id),
+    ).fetchone()
+    if not att:
+        db.rollback()
+        return jsonify({"error": "题目记录不存在，请刷新页面"}), 404
+    if att["corrected"]:
+        db.rollback()
+        return jsonify({"error": "这道题已经更正过了"}), 409
+    if att["status"] not in ("wrong", "unanswered", "skipped"):
+        db.rollback()
+        return jsonify({"error": "这道题没有被判错，无需更正"}), 400
+    answered_at = att["answered_at"]
+    if not answered_at or answered_at < datetime.now(APP_TZ) - timedelta(hours=CORRECTION_WINDOW_HOURS):
+        db.rollback()
+        return jsonify({"error": "只能更正24小时内的题目"}), 400
 
-    if restore_streak:
-        target_streak = max(target_streak, user[streak_col] or 0)
+    streak_type = att["streak_type"] if att["streak_type"] in _STREAK_COLS else "recognition"
+    streak_col, awarded_col, unanswered_col = _STREAK_COLS[streak_type]
+    is_writing = streak_type == "writing"
+    current_streak = user[streak_col] or 0
+    current_awarded = user[awarded_col] or 0
+    coins_delta = 0
+    target_streak = current_streak
+    target_awarded = current_awarded
+
+    if att["streak_effect"] == "reset":
+        latest = db.execute(
+            """SELECT id FROM question_attempts
+               WHERE user_id = %s AND streak_type = %s AND streak_effect = 'reset'
+               ORDER BY answered_at DESC, id DESC LIMIT 1""",
+            (user_id, att["streak_type"]),
+        ).fetchone()
+        if not latest or latest["id"] != att["id"]:
+            db.rollback()
+            return jsonify({"error": "只能更正最近一次中断连击的题目"}), 400
+        streak_before = att["streak_before"] or 0
+        awarded_before = att["awarded_before"] or 0
+        target_streak = streak_before + 1 + current_streak
         target_awarded = calc_streak_coins(target_streak, is_writing, db)
-        coins_delta = max(0, target_awarded - previous_awarded)
-
+        # Coins already paid for this climb: awarded_before (before the reset)
+        # plus current_awarded (since the reset).
+        coins_delta = max(0, target_awarded - awarded_before - current_awarded)
         db.execute(
-            psycopg.sql.SQL("UPDATE users SET {streak} = %s, {awarded} = %s, coins = coins + %s WHERE id = %s").format(
+            psycopg.sql.SQL(
+                "UPDATE users SET {streak} = %s, {awarded} = %s, {unanswered} = 0, coins = coins + %s WHERE id = %s"
+            ).format(
                 streak=psycopg.sql.Identifier(streak_col),
                 awarded=psycopg.sql.Identifier(awarded_col),
+                unanswered=psycopg.sql.Identifier(unanswered_col),
             ),
-            (target_streak, target_awarded, coins_delta, session["user_id"]),
+            (target_streak, target_awarded, coins_delta, user_id),
         )
         if coins_delta:
             db.execute(
                 "INSERT INTO coin_transactions (user_id, amount, source, mode, grade, details) VALUES (%s, %s, 'admin', %s, %s, %s)",
                 (
-                    session["user_id"], coins_delta, mode, data.get("grade", ""),
-                    f"识别错误更正 · 连击恢复到 {target_streak}",
+                    user_id, coins_delta, att["mode"], att["grade"],
+                    f"识别错误更正 · 连击恢复到 {target_streak} · 题#{att['id']}",
                 ),
             )
-    else:
-        target_streak = user[streak_col] or 0
-        target_awarded = user[awarded_col] or 0
-        coins_delta = 0
 
-    character = (data.get("character") or data.get("expected") or "").strip()
-    if character:
+    note = ",".join(n for n in [att["note"] or "", "corrected"] if n)
+    db.execute(
+        """UPDATE question_attempts
+           SET corrected = TRUE, status = 'correct', server_correct = TRUE, note = %s,
+               meta = COALESCE(meta, '{}'::jsonb) || %s
+           WHERE id = %s""",
+        (note, Jsonb({"corrected_at": datetime.now(APP_TZ).isoformat(),
+                      "restored_streak": target_streak, "correction_coins": coins_delta}), att["id"]),
+    )
+
+    char, _pinyin = _attempt_char_pinyin(dict(att["expected"] or {}, mode=att["mode"]))
+    if char:
         db.execute(
             """DELETE FROM wrong_answers
                WHERE id IN (
                  SELECT id FROM wrong_answers
                  WHERE user_id = %s AND character = %s AND mode = %s
+                   AND created_at >= ((%s::timestamptz AT TIME ZONE current_setting('TimeZone')) - interval '1 hour')
                  ORDER BY created_at DESC LIMIT 3
                )""",
-            (session["user_id"], character, mode),
+            (user_id, char, att["mode"], att["created_at"]),
         )
 
+    coins_row = db.execute("SELECT coins FROM users WHERE id = %s", (user_id,)).fetchone()
     db.commit()
     return jsonify({
         "ok": True,
+        "attempt_id": att["id"],
+        "attempt_status": "correct",
+        "streak_type": streak_type,
         "streak": target_streak,
-        "coins": user["coins"] + coins_delta,
+        "coins": coins_row["coins"] if coins_row else user["coins"] + coins_delta,
         "coins_earned": coins_delta,
         "coins_awarded": target_awarded,
+        "streak_restored": att["streak_effect"] == "reset",
+        "character": char,
+        "mode": att["mode"],
     })
 
 
@@ -3403,18 +3679,60 @@ def review_question():
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
 
-    data = request.get_json()
-    character = data.get("character", "")
-    pinyin = data.get("pinyin", "")
-    words = data.get("words", "")
-    grade = data.get("grade", "")
-    mode = data.get("mode", "char_to_pinyin")
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    payload, error = _build_review_question(data)
+    if error:
+        return jsonify({"error": error}), 400
+    db = get_db()
+    _issue_attempt(db, session["user_id"], payload, source="review", grade=_string_value(data.get("grade", "")))
+    db.commit()
+    return jsonify(payload)
+
+
+@app.route("/api/review_questions", methods=["POST"])
+def review_questions_batch():
+    """Batch version for the in-page 订正 review: {items: [{character, pinyin,
+    words, grade, mode}, ...]} -> {questions: [...]} (same order; an item
+    that cannot be built is returned as {error, index})."""
+    if "user_id" not in session:
+        return jsonify({"error": "未登录"}), 401
+    data = request.get_json(force=True, silent=True)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return jsonify({"error": "参数错误"}), 400
+    db = get_db()
+    questions = []
+    for idx, item in enumerate(items[:200]):
+        if not isinstance(item, dict):
+            questions.append({"error": "参数错误", "index": idx})
+            continue
+        payload, error = _build_review_question(item)
+        if error:
+            questions.append({"error": error, "index": idx})
+            continue
+        _issue_attempt(db, session["user_id"], payload, source="review",
+                       grade=_string_value(item.get("grade", "")), question_index=idx)
+        payload["grade"] = _string_value(item.get("grade", ""))
+        questions.append(payload)
+    db.commit()
+    return jsonify({"questions": questions, "streak_counted": False, "streak_message": REVIEW_STREAK_MESSAGE})
+
+
+def _build_review_question(data):
+    """Return (question_payload, error_message) for one wrong-answer item."""
+    character = _string_value(data.get("character", ""))
+    pinyin = _string_value(data.get("pinyin", ""))
+    words = _string_value(data.get("words", ""))
+    grade = _string_value(data.get("grade", ""))
+    mode = _string_value(data.get("mode", "char_to_pinyin"))
     question_mode = "dictation_handwrite" if mode == "dictation_handwrite" else "pinyin_typing"
     words = _recognition_word_hint(character, pinyin, grade, words)
 
     char_list = CHARACTERS.get(grade, [])
     if len(char_list) < 4:
-        return jsonify({"error": "年级数据不足"}), 400
+        return None, "年级数据不足"
 
     # Build a "correct" entry compatible with _pick_distractors
     correct = {"char": character, "pinyin": pinyin, "words": words.split("、") if words else []}
@@ -3450,27 +3768,27 @@ def review_question():
                 cw = words.split("、")[0]
             if cw:
                 resp["context_word"] = cw
-        return jsonify(resp)
+        return resp, ""
 
     if question_mode == "pinyin_to_char":
         distractors = _pick_distractors(correct, others, key="char")
         options = [character] + [d["char"] for d in distractors]
         random.shuffle(options)
-        return jsonify({
+        return {
             "mode": question_mode, "question": pinyin, "options": options,
             "correct_index": options.index(character),
             "answer": character, "word_hint": words,
-        })
+        }, ""
 
     if question_mode == "listen_to_char":
         distractors = _pick_distractors(correct, others, key="char", exclude_homophones=True)
         options = [character] + [d["char"] for d in distractors]
         random.shuffle(options)
-        return jsonify({
+        return {
             "mode": question_mode, "question": character, "question_pinyin": pinyin,
             "options": options, "correct_index": options.index(character),
             "answer": character, "word_hint": words,
-        })
+        }, ""
 
     if question_mode == "dictation_handwrite":
         payload = {"mode": question_mode, "question": pinyin, "answer": character}
@@ -3478,9 +3796,9 @@ def review_question():
             hint = HOMOPHONE_HINTS.get(character)
             if hint:
                 payload["homophone_hint"] = hint
-        return jsonify(payload)
+        return payload, ""
 
-    return jsonify({"error": f"Unknown mode: {mode}"}), 400
+    return None, f"Unknown mode: {mode}"
 
 
 @app.route("/api/review_done", methods=["POST"])
@@ -3535,8 +3853,8 @@ def mastered_words_api():
         return jsonify({"error": "未登录"}), 401
     db = get_db()
     rows = db.execute(
-        """SELECT character, pinyin, words, grade, mode, review_count,
-                  source_date AS date, DATE(mastered_at) as mastered_date
+        f"""SELECT character, pinyin, words, grade, mode, review_count,
+                  source_date AS date, {_local_date_sql('mastered_at')} as mastered_date
            FROM wrong_answer_events
            WHERE user_id = %s AND mastered = 1
            ORDER BY mastered_at DESC, id DESC""",
@@ -3665,14 +3983,23 @@ def question():
     elif lesson:
         lesson_nums = [int(x) for x in lesson.split(",") if x.strip().isdigit()]
 
-    if lesson_nums:
-        result = _generate_lesson_question(grade, mode, lesson_nums)
-    else:
-        result = _generate_question(grade, mode)
+    # Optional "avoid" list (answers separated by "|") lets the client ask
+    # for an unseen question in one request instead of up to 8.
+    avoid = {a for a in request.args.get("avoid", "").split("|")[:500] if a}
+    result = None
+    for _ in range(8 if avoid else 1):
+        if lesson_nums:
+            result = _generate_lesson_question(grade, mode, lesson_nums)
+        else:
+            result = _generate_question(grade, mode)
+        if "error" in result:
+            return jsonify(result), 400
+        if (result.get("answer") or result.get("question")) not in avoid:
+            break
 
-    if "error" in result:
-        return jsonify(result), 400
-
+    db = get_db()
+    _issue_attempt(db, session["user_id"], result, source="game", grade=grade)
+    db.commit()
     return jsonify(result)
 
 
@@ -3680,7 +4007,7 @@ def question():
 
 @app.route("/api/admin/login", methods=["POST"])
 def admin_login():
-    if _rate_limited(f"admin_login:{request.remote_addr}", 5, 300):
+    if _rate_limited(f"admin_login:{_client_ip()}", 5, 300):
         return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
 
     data = request.get_json(force=True, silent=True)
@@ -3688,26 +4015,34 @@ def admin_login():
         return jsonify({"error": "无效的请求数据"}), 400
     if not (ADMIN_PASSWORD_HASH or _legacy_admin_pw):
         return jsonify({"error": "管理员认证未配置"}), 500
-    if not _verify_admin_password(data.get("password", "")):
+    if _admin_password_rate_limited():
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+    if not _verify_admin_password(_string_value(data.get("password", ""))):
         return jsonify({"error": "管理员密码错误"}), 401
     session["is_admin"] = True
-    return jsonify({"ok": True})
+    session["admin_at"] = _time_mod.time()
+    return jsonify({"ok": True, "expires_in": ADMIN_SESSION_SECONDS})
 
 
 @app.route("/api/admin/logout", methods=["POST"])
 def admin_logout():
     session.pop("is_admin", None)
+    session.pop("admin_at", None)
     return jsonify({"ok": True})
 
 
 @app.route("/api/admin/check")
 def admin_check():
-    return jsonify({"is_admin": session.get("is_admin", False)})
+    is_admin = _is_admin()
+    remaining = 0
+    if is_admin:
+        remaining = max(0, int(ADMIN_SESSION_SECONDS - (_time_mod.time() - float(session.get("admin_at") or 0))))
+    return jsonify({"is_admin": is_admin, "expires_in": remaining})
 
 
 @app.route("/api/admin/items", methods=["GET"])
 def admin_items():
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
     db = get_db()
     return jsonify({"items": _get_exchange_packages(db)})
@@ -3716,7 +4051,7 @@ def admin_items():
 @app.route("/api/admin/users")
 def admin_users():
     """Return all registered users with summary stats."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()
@@ -3749,7 +4084,7 @@ def admin_users():
 @app.route("/api/admin/user/<int:user_id>/details")
 def admin_user_details(user_id):
     """Return detailed history for a specific user."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()
@@ -3766,19 +4101,19 @@ def admin_user_details(user_id):
 
     # Score history grouped by date
     scores = db.execute(
-        """SELECT DATE(created_at) as date, grade, mode,
+        f"""SELECT {_local_date_sql('created_at')} as date, grade, mode,
                   SUM(total_questions) as total_questions,
                   SUM(correct_answers) as correct_answers,
                   SUM(score) as score
            FROM scores WHERE user_id = %s
-           GROUP BY DATE(created_at), grade, mode
+           GROUP BY {_local_date_sql('created_at')}, grade, mode
            ORDER BY date DESC LIMIT 200""",
         (user_id,),
     ).fetchall()
 
     # Wrong answers
     wrong_answers = db.execute(
-        """SELECT character, pinyin, words, grade, mode, review_count, DATE(created_at) as date
+        f"""SELECT character, pinyin, words, grade, mode, review_count, {_local_date_sql('created_at')} as date
            FROM wrong_answers WHERE user_id = %s
            ORDER BY created_at DESC""",
         (user_id,),
@@ -3786,7 +4121,7 @@ def admin_user_details(user_id):
 
     # Mastered words
     mastered = db.execute(
-        """SELECT character, pinyin, words, grade, mode, DATE(mastered_at) as mastered_date
+        f"""SELECT character, pinyin, words, grade, mode, {_local_date_sql('mastered_at')} as mastered_date
            FROM wrong_answer_events WHERE user_id = %s AND mastered = 1
            ORDER BY mastered_at DESC, id DESC""",
         (user_id,),
@@ -3801,12 +4136,12 @@ def admin_user_details(user_id):
         (user_id,),
     ).fetchall()
     coin_daily = db.execute(
-        """SELECT DATE(created_at) as date, source,
+        f"""SELECT {_local_date_sql('created_at')} as date, source,
                   COALESCE(SUM(amount), 0) as net,
                   COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as earned,
                   COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0) as spent
            FROM coin_transactions WHERE user_id = %s
-           GROUP BY DATE(created_at), source
+           GROUP BY {_local_date_sql('created_at')}, source
            ORDER BY date DESC LIMIT 200""",
         (user_id,),
     ).fetchall()
@@ -3845,7 +4180,7 @@ def admin_user_details(user_id):
 
 @app.route("/api/admin/user/<int:user_id>/coins", methods=["POST"])
 def admin_adjust_user_coins(user_id):
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
     data = request.get_json(force=True, silent=True) or {}
     try:
@@ -3857,7 +4192,7 @@ def admin_adjust_user_coins(user_id):
     reason = (data.get("reason") or "管理员手动调整").strip()[:200]
 
     db = get_db()
-    user = db.execute("SELECT coins FROM users WHERE id = %s", (user_id,)).fetchone()
+    user = db.execute("SELECT coins FROM users WHERE id = %s FOR UPDATE", (user_id,)).fetchone()
     if not user:
         return jsonify({"error": "用户不存在"}), 404
     delta = target_coins - (user["coins"] or 0)
@@ -3874,7 +4209,7 @@ def admin_adjust_user_coins(user_id):
 @app.route("/api/admin/user/<int:user_id>/streaks", methods=["POST"])
 def admin_adjust_user_streaks(user_id):
     """Overwrite a user's coin streak counters after admin-verified issues."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
     data = request.get_json(force=True, silent=True) or {}
     try:
@@ -3912,7 +4247,7 @@ def admin_adjust_user_streaks(user_id):
 @app.route("/admin/user/<int:user_id>/wrong")
 def admin_user_wrong_page(user_id):
     """Full-page view of a user's wrong answers (admin only)."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return redirect(url_for("index"))
     db = get_db()
     user = db.execute("SELECT username FROM users WHERE id = %s", (user_id,)).fetchone()
@@ -3923,7 +4258,7 @@ def admin_user_wrong_page(user_id):
 
 @app.route("/api/admin/settings", methods=["GET", "POST"])
 def admin_settings():
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()
@@ -3934,15 +4269,34 @@ def admin_settings():
 
         if "coin_rules" in data:
             rules = data["coin_rules"]
-            # Validate structure
+            if not isinstance(rules, dict):
+                return jsonify({"error": "规则格式错误"}), 400
+            # Validate structure: streak >= 1 strictly increasing, coins >= 0.
             for key in ("recognition", "writing"):
-                if key not in rules or not isinstance(rules[key], list):
+                if key not in rules or not isinstance(rules[key], list) or not rules[key]:
                     return jsonify({"error": f"缺少 {key} 规则"}), 400
+                last_streak = 0
                 for m in rules[key]:
-                    if not isinstance(m.get("streak"), int) or not isinstance(m.get("coins"), int):
+                    if not isinstance(m, dict) or type(m.get("streak")) is not int or type(m.get("coins")) is not int:
                         return jsonify({"error": "规则格式错误: 需要 streak 和 coins 为整数"}), 400
+                    if m["streak"] < 1 or m["coins"] < 0:
+                        return jsonify({"error": "规则格式错误: 连击数需≥1，金币数需≥0"}), 400
+                    if m["streak"] <= last_streak:
+                        return jsonify({"error": "规则格式错误: 连击数需要从小到大排列"}), 400
+                    last_streak = m["streak"]
             db.execute("INSERT INTO settings (key, value) VALUES ('coin_rules', %s) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
                        (json.dumps(rules, ensure_ascii=False),))
+            # Re-base every user's high-water mark on the new rules so a rule
+            # change neither blocks future payouts nor pays a windfall.
+            for u in db.execute(
+                "SELECT id, recognition_streak, writing_streak FROM users ORDER BY id FOR UPDATE"
+            ).fetchall():
+                db.execute(
+                    """UPDATE users SET recognition_coins_awarded = %s, writing_coins_awarded = %s
+                       WHERE id = %s""",
+                    (calc_streak_coins(u["recognition_streak"] or 0, False, db),
+                     calc_streak_coins(u["writing_streak"] or 0, True, db), u["id"]),
+                )
 
         if "exchange_packages" in data:
             pkgs = data["exchange_packages"]
@@ -4046,157 +4400,567 @@ def coin_eligible_check():
     return jsonify(info)
 
 
-@app.route("/api/streak", methods=["POST"])
-def streak_update():
-    """Update persistent streak on each answer. Awards coins at milestones."""
-    if "user_id" not in session:
-        return jsonify({"error": "未登录"}), 401
-    if _rate_limited(f"streak:{session['user_id']}", 240, 600):
-        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+# ---------------------------------------------------------------------------
+# Server-issued question attempts and server-side settlement of the streak.
+#
+# Every counted answer settles exactly one row of question_attempts, issued
+# by the server together with the question. Settlement takes the user row
+# lock first, then the attempt row lock, so concurrent/replayed reports can
+# pay a milestone at most once and a replayed attempt changes nothing.
+# ---------------------------------------------------------------------------
 
-    data = request.get_json(force=True, silent=True)
-    if not data:
-        return jsonify({"error": "无效的请求数据"}), 400
+ATTEMPT_SOURCES = ("game", "homework", "review", "preview")
+ATTEMPT_OUTCOMES = ("correct", "wrong", "unanswered", "skipped", "neutral")
+CHOICE_MODES = ("char_to_pinyin", "pinyin_to_char", "listen_to_char")
+STALE_CLIENT_MESSAGE = "版本已更新，请刷新页面"
+ALREADY_ANSWERED_MESSAGE = "本题已作答"
+DAILY_DUP_MESSAGE = "今天已答对过这个字/词，不重复计连击"
+PREVIEW_STREAK_MESSAGE = "预习不计连击"
+REVIEW_STREAK_MESSAGE = "复习不计连击"
+READ_ALOUD_STREAK_MESSAGE = "看字读音由语音评测判定"
+_STREAK_COLS = {
+    "writing": ("writing_streak", "writing_coins_awarded", "writing_unanswered_exits"),
+    "recognition": ("recognition_streak", "recognition_coins_awarded", "recognition_unanswered_exits"),
+}
 
-    correct = data.get("correct", False)
-    is_unanswered = data.get("unanswered") is True
-    mode = data.get("mode", "")
-    game_grade = data.get("grade", "")  # grade of the game being played
-    forced_ineligible_message = ""
-    # source: 'game' | 'homework' — defaults to 'game' for legacy clients
-    source = data.get("source", "game")
-    if source not in ("game", "homework"):
-        source = "game"
-    is_writing = mode == "dictation_handwrite"
-    STREAK_COLS = {
-        "writing": ("writing_streak", "writing_coins_awarded", "writing_unanswered_exits"),
-        "recognition": ("recognition_streak", "recognition_coins_awarded", "recognition_unanswered_exits"),
-    }
-    streak_col, awarded_col, unanswered_col = STREAK_COLS["writing" if is_writing else "recognition"]
 
-    db = get_db()
-    user = db.execute(
-        psycopg.sql.SQL("SELECT {streak}, {awarded}, {unanswered}, coins FROM users WHERE id = %s").format(
-            streak=psycopg.sql.Identifier(streak_col),
-            awarded=psycopg.sql.Identifier(awarded_col),
-            unanswered=psycopg.sql.Identifier(unanswered_col),
+def _streak_type_for_mode(mode):
+    return "writing" if mode == "dictation_handwrite" else "recognition"
+
+
+def _parse_attempt_id(value):
+    if isinstance(value, bool):
+        return 0
+    try:
+        attempt_id = int(value)
+    except (TypeError, ValueError):
+        return 0
+    return attempt_id if 0 < attempt_id < 2 ** 62 else 0
+
+
+# --- Python ports of the client's answer normalisation (templates/index.html).
+# Keep these in sync with normalizeHanziAnswer / hanziAnswersMatch /
+# normalizePinyin / parseNumberTonePinyin / pinyinAnswersMatch.
+
+_HANZI_CHAR_RE = re.compile(r"[㐀-鿿豈-﫿]")
+# JavaScript's \s / String.prototype.trim() whitespace set.
+_JS_WS = "\t\n\v\f\r    -     　﻿"
+_JS_WS_SPLIT_RE = re.compile(f"[{_JS_WS}]+")
+_JS_TRIM_RE = re.compile(f"^[{_JS_WS}]+|[{_JS_WS}]+$")
+_TONE_VOWELS = {
+    "a": "āáǎà", "e": "ēéěè", "i": "īíǐì",
+    "o": "ōóǒò", "u": "ūúǔù", "ü": "ǖǘǚǜ",
+}
+
+
+def _js_trim(s):
+    return _JS_TRIM_RE.sub("", s)
+
+
+def _normalize_hanzi_answer(text):
+    """normalizeHanziAnswer(): NFKC, keep only CJK ideographs."""
+    return "".join(_HANZI_CHAR_RE.findall(unicodedata.normalize("NFKC", str(text or ""))))
+
+
+def _hanzi_answers_match(user_text, expected_text):
+    expected = _normalize_hanzi_answer(expected_text)
+    return bool(expected) and _normalize_hanzi_answer(user_text) == expected
+
+
+def _game_apply_tone(base, tone):
+    if not base:
+        return ""
+    base = _js_trim(base.lower()).replace("v", "ü")
+    if tone == 0:
+        return base
+    target = -1
+    for i, ch in enumerate(base):
+        if ch in ("a", "e"):
+            target = i
+            break
+    if target == -1:
+        ou_idx = base.find("ou")
+        if ou_idx != -1:
+            target = ou_idx
+        else:
+            for i in range(len(base) - 1, -1, -1):
+                if base[i] in "aeiouü":
+                    target = i
+                    break
+    if target == -1:
+        return base
+    ch = base[target]
+    toned = _TONE_VOWELS[ch][tone - 1] if ch in _TONE_VOWELS else ch
+    return base[:target] + toned + base[target + 1:]
+
+
+def _parse_number_tone_pinyin(value):
+    value = _js_trim(unicodedata.normalize("NFC", str(value or "")).lower()).replace("v", "ü")
+    if not value:
+        return ""
+    last = value[-1]
+    if "0" <= last <= "4":
+        return _game_apply_tone(value[:-1], int(last))
+    return value
+
+
+def _normalize_pinyin(s):
+    return " ".join(_parse_number_tone_pinyin(p) for p in _JS_WS_SPLIT_RE.split(_js_trim(str(s or "").lower())))
+
+
+def _clean_pinyin_token(s):
+    s = _js_trim(unicodedata.normalize("NFC", str(s or ""))).lower()
+    return s.replace("’", "").replace("'", "").replace("u:", "ü").replace("v", "ü")
+
+
+def _pinyin_tone_number(syllable):
+    clean = _clean_pinyin_token(_parse_number_tone_pinyin(syllable))
+    if re.search("[āēīōūǖ]", clean):
+        return 1
+    if re.search("[áéíóúǘ]", clean):
+        return 2
+    if re.search("[ǎěǐǒǔǚ]", clean):
+        return 3
+    if re.search("[àèìòùǜ]", clean):
+        return 4
+    return 0
+
+
+def _normalized_pinyin_syllables(s):
+    return [p for p in _JS_WS_SPLIT_RE.split(_normalize_pinyin(s)) if p]
+
+
+def _pinyin_question_chars(expected, count):
+    for key in ("question", "display_char", "character", "word"):
+        chars = _HANZI_CHAR_RE.findall(str(expected.get(key) or ""))
+        if len(chars) == count:
+            return chars
+    return []
+
+
+def _equivalent_sandhi_syllables(ch, syllables, index):
+    allowed = {syllables[index]}
+    nxt = syllables[index + 1] if index + 1 < len(syllables) else ""
+    if ch == "不" and _pinyin_tone_number(nxt) == 4:
+        allowed.update(("bù", "bú"))
+    if ch == "一":
+        next_tone = _pinyin_tone_number(nxt)
+        allowed.add("yī")
+        if next_tone == 4:
+            allowed.add("yí")
+        elif 1 <= next_tone <= 3:
+            allowed.add("yì")
+    return allowed
+
+
+def _pinyin_answers_match(user_answer, expected_answer, expected):
+    """pinyinAnswersMatch(): strict tones, ü/v, number tones, 一/不 sandhi."""
+    if _normalize_pinyin(user_answer) == _normalize_pinyin(expected_answer):
+        return True
+    user_syllables = _normalized_pinyin_syllables(user_answer)
+    expected_syllables = _normalized_pinyin_syllables(expected_answer)
+    if len(user_syllables) != len(expected_syllables):
+        return False
+    chars = _pinyin_question_chars(expected or {}, len(expected_syllables))
+    if not chars:
+        return False
+    for i, expected_syllable in enumerate(expected_syllables):
+        allowed = _equivalent_sandhi_syllables(chars[i], expected_syllables, i)
+        if user_syllables[i] not in allowed and user_syllables[i] != expected_syllable:
+            return False
+    return True
+
+
+def _judge_answer(expected, mode, answer):
+    """Server-side verdict for an answer. Returns True/False, or None when
+    the mode cannot be judged from text (read_aloud: ASR endpoint only)."""
+    expected = expected or {}
+    answer = "" if answer is None else str(answer)
+    expected_answer = str(expected.get("answer") or "")
+    if mode in CHOICE_MODES:
+        exp = unicodedata.normalize("NFC", expected_answer.strip())
+        return bool(exp) and unicodedata.normalize("NFC", answer.strip()) == exp
+    if mode == "pinyin_typing":
+        return bool(expected_answer.strip()) and _pinyin_answers_match(answer, expected_answer, expected)
+    if mode == "dictation_handwrite":
+        return _hanzi_answers_match(answer, expected_answer)
+    return None
+
+
+def _attempt_char_pinyin(q):
+    mode = q.get("mode", "")
+    if mode == "pinyin_to_char":
+        char = q.get("display_char") or q.get("answer") or ""
+        pinyin = q.get("display_pinyin") or q.get("question") or ""
+    elif mode == "listen_to_char":
+        char = q.get("display_char") or q.get("answer") or q.get("question") or ""
+        pinyin = q.get("display_pinyin") or q.get("question_pinyin") or ""
+    elif mode == "dictation_handwrite":
+        char = q.get("answer") or q.get("display_char") or ""
+        pinyin = q.get("question") or q.get("display_pinyin") or ""
+    else:  # char_to_pinyin, pinyin_typing, read_aloud
+        char = q.get("display_char") or q.get("question") or ""
+        pinyin = q.get("display_pinyin") or q.get("answer") or ""
+    return str(char), str(pinyin)
+
+
+def _attempt_item_key(q):
+    """Canonical item: 'char|pinyin' for recognition, the word for dictation."""
+    char, pinyin = _attempt_char_pinyin(q)
+    if q.get("mode") == "dictation_handwrite":
+        return _normalize_hanzi_answer(char) or char
+    return f"{char}|{pinyin}"
+
+
+_EXPECTED_KEYS = (
+    "answer", "question", "display_char", "display_pinyin", "options",
+    "correct_index", "answer_char", "context_word", "question_pinyin",
+)
+
+
+def _issue_attempt(db, user_id, q, *, source, grade, assignment_id=None, question_index=None):
+    """Insert a question_attempts row for question payload q, set
+    q['attempt_id'] and return the id. The caller commits."""
+    if source not in ATTEMPT_SOURCES:
+        raise ValueError(f"bad attempt source: {source}")
+    mode = q.get("mode", "")
+    expected = {k: q.get(k) for k in _EXPECTED_KEYS if q.get(k) is not None}
+    row = db.execute(
+        """INSERT INTO question_attempts
+               (user_id, source, assignment_id, question_index, grade, mode,
+                streak_type, item_key, expected)
+           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+           RETURNING id""",
+        (
+            user_id, source, assignment_id, question_index, grade or "", mode,
+            _streak_type_for_mode(mode), _attempt_item_key(q), Jsonb(expected),
         ),
-        (session["user_id"],),
     ).fetchone()
-    if not user:
-        return jsonify({"error": "用户不存在"}), 404
+    q["attempt_id"] = row["id"]
+    return row["id"]
 
-    if source == "homework" and data.get("assignment_id"):
-        try:
-            assignment_id = int(data.get("assignment_id"))
-        except (TypeError, ValueError):
-            assignment_id = 0
+
+def _attempt_coin_eligibility(db, user_id, att):
+    """Book-range rule + attempt source rules (preview/review never count;
+    homework only while its assignment is pending and not stale)."""
+    source = att["source"]
+    if source == "preview":
+        return {"eligible": False, "message": PREVIEW_STREAK_MESSAGE}
+    if source == "review":
+        return {"eligible": False, "message": REVIEW_STREAK_MESSAGE}
+    grade = att["grade"]
+    if source == "homework":
         assignment = db.execute(
             """SELECT grade, type, lesson_num, mode, status
                FROM daily_assignments WHERE id = %s AND user_id = %s""",
-            (assignment_id, session["user_id"]),
-        ).fetchone() if assignment_id else None
-        if assignment:
-            game_grade = assignment["grade"]
-            asn_mode = assignment["mode"] if "mode" in assignment.keys() else "by_lesson"
-            if assignment["status"] != "pending":
-                forced_ineligible_message = "该作业已完成，不参与金币连击计算"
-            elif asn_mode == "book_review" and _book_review_assignment_stale_after_completion(
-                db, session["user_id"], assignment
-            ):
-                forced_ineligible_message = "该册已复习完，不参与金币连击计算"
-        else:
-            forced_ineligible_message = COIN_UNVERIFIED_MESSAGE
+            (att["assignment_id"], user_id),
+        ).fetchone() if att["assignment_id"] else None
+        if not assignment:
+            return {"eligible": False, "message": COIN_UNVERIFIED_MESSAGE}
+        if assignment["status"] != "pending":
+            return {"eligible": False, "message": "该作业已完成，不参与金币连击计算"}
+        asn_mode = assignment["mode"] if "mode" in assignment.keys() else "by_lesson"
+        if asn_mode == "book_review" and _book_review_assignment_stale_after_completion(db, user_id, assignment):
+            return {"eligible": False, "message": "该册已复习完，不参与金币连击计算"}
+        grade = assignment["grade"]
+    return _coin_eligibility_info(db, user_id, att["mode"], grade)
 
-    # Check if this game grade participates in the coin streak.
-    eligibility = (
-        {"eligible": False, "message": forced_ineligible_message}
-        if forced_ineligible_message
-        else _coin_eligibility_info(db, session["user_id"], mode, game_grade)
-    )
-    coin_eligible = eligibility["eligible"]
 
-    coins_earned = 0
-    new_awarded = user[awarded_col]
-    unanswered_count = user[unanswered_col] or 0
-    unanswered_grace = False
-    streak_broken = False
-    if not coin_eligible:
-        # Out-of-range practice is ignored for the coin streak: it neither
-        # increments nor resets the existing persistent streak.
-        new_streak = user[streak_col]
-    elif correct:
-        new_streak = user[streak_col] + 1
-        unanswered_count = 0
-        total_coins_at_streak = calc_streak_coins(new_streak, is_writing, db)
-        coins_earned = total_coins_at_streak - user[awarded_col]
-        new_awarded = total_coins_at_streak
-        if coins_earned > 0:
-            db.execute(
-                psycopg.sql.SQL("UPDATE users SET {streak} = %s, {awarded} = %s, {unanswered} = 0, coins = coins + %s WHERE id = %s").format(
-                    streak=psycopg.sql.Identifier(streak_col),
-                    awarded=psycopg.sql.Identifier(awarded_col),
-                    unanswered=psycopg.sql.Identifier(unanswered_col),
-                ),
-                (new_streak, total_coins_at_streak, coins_earned, session["user_id"]),
-            )
-            db.execute(
-                "INSERT INTO coin_transactions (user_id, amount, source, mode, grade, details) VALUES (%s, %s, %s, %s, %s, %s)",
-                (session["user_id"], coins_earned, source, mode, game_grade,
-                 f"连对 {new_streak} 次 · {'写字' if is_writing else '认字'}"),
-            )
-        else:
-            db.execute(
-                psycopg.sql.SQL("UPDATE users SET {streak} = %s, {unanswered} = 0 WHERE id = %s").format(
-                    streak=psycopg.sql.Identifier(streak_col),
-                    unanswered=psycopg.sql.Identifier(unanswered_col),
-                ),
-                (new_streak, session["user_id"]),
-            )
-    elif is_unanswered:
-        new_streak = 0
-        new_awarded = 0
-        unanswered_count = 0
-        streak_broken = True
-        db.execute(
-            psycopg.sql.SQL("UPDATE users SET {streak} = 0, {awarded} = 0, {unanswered} = 0 WHERE id = %s").format(
-                streak=psycopg.sql.Identifier(streak_col),
-                awarded=psycopg.sql.Identifier(awarded_col),
-                unanswered=psycopg.sql.Identifier(unanswered_col),
-            ),
-            (session["user_id"],),
-        )
-    else:
-        new_streak = 0
-        new_awarded = 0
-        unanswered_count = 0
-        streak_broken = True
-        db.execute(
-            psycopg.sql.SQL("UPDATE users SET {streak} = 0, {awarded} = 0, {unanswered} = 0 WHERE id = %s").format(
-                streak=psycopg.sql.Identifier(streak_col),
-                awarded=psycopg.sql.Identifier(awarded_col),
-                unanswered=psycopg.sql.Identifier(unanswered_col),
-            ),
-            (session["user_id"],),
-        )
+def _attempt_correct_flag(status, server_correct):
+    if status == "correct":
+        return True
+    if status in ("wrong", "unanswered", "skipped"):
+        return False
+    return server_correct if isinstance(server_correct, bool) else None
 
-    db.commit()
-    return jsonify({
-        "streak": new_streak,
+
+def _streak_payload(*, att, user, streak, awarded, coins, coins_earned, eligibility,
+                    status, effect, server_correct, message, note, replayed=False,
+                    original_coins_earned=None):
+    expected = att["expected"] or {}
+    payload = {
+        "attempt_id": att["id"],
+        "attempt_status": status,
+        "streak_effect": effect or "none",
+        "streak_type": att["streak_type"],
+        "mode": att["mode"],
+        "source": att["source"],
+        "correct": _attempt_correct_flag(status, server_correct),
+        "server_correct": server_correct,
+        "expected": expected.get("answer", ""),
+        "streak": streak,
         "coins_earned": coins_earned,
-        "coins": user["coins"] + coins_earned,
-        "coin_eligible": coin_eligible,
-        "coin_eligibility_message": eligibility["message"],
-        "game_grade": game_grade,
+        "coins": coins,
+        "coin_eligible": bool(eligibility.get("eligible")),
+        "coin_eligibility_message": eligibility.get("message", ""),
+        "game_grade": att["grade"],
         "homework_grade": eligibility.get("homework_grade", ""),
         "eligible_from_grade": eligibility.get("eligible_from_grade", ""),
         "lookback_books": eligibility.get("lookback_books", COIN_STREAK_LOOKBACK_BOOKS),
-        "coins_awarded": new_awarded,
-        "unanswered_count": unanswered_count,
+        "coins_awarded": awarded,
+        "unanswered_count": 0,
         "unanswered_limit": UNANSWERED_STREAK_GRACE_LIMIT,
-        "unanswered_grace": unanswered_grace,
-        "streak_broken": streak_broken,
-    })
+        "unanswered_grace": False,
+        "streak_broken": effect == "reset" and not replayed,
+        "counted": effect in ("+1", "reset"),
+        "message": message,
+        "note": note or "",
+        "replayed": replayed,
+        "recognition_streak": user["recognition_streak"] if att["streak_type"] != "recognition" else streak,
+        "writing_streak": user["writing_streak"] if att["streak_type"] != "writing" else streak,
+    }
+    if original_coins_earned is not None:
+        payload["original_coins_earned"] = original_coins_earned
+    return payload
+
+
+def _stale_streak_payload(user, mode=""):
+    streak_type = _streak_type_for_mode(mode) if mode else None
+    streak = user[_STREAK_COLS[streak_type][0]] if (user and streak_type) else None
+    return {
+        "attempt_id": None,
+        "attempt_status": None,
+        "streak_effect": "none",
+        "correct": None,
+        "streak": streak,
+        "recognition_streak": user["recognition_streak"] if user else 0,
+        "writing_streak": user["writing_streak"] if user else 0,
+        "coins_earned": 0,
+        "coins": user["coins"] if user else 0,
+        "coin_eligible": False,
+        "coin_eligibility_message": STALE_CLIENT_MESSAGE,
+        "message": STALE_CLIENT_MESSAGE,
+        "streak_broken": False,
+        "counted": False,
+        "stale": True,
+        "unanswered_count": 0,
+        "unanswered_limit": UNANSWERED_STREAK_GRACE_LIMIT,
+        "unanswered_grace": False,
+    }
+
+
+def _settle_attempt(db, user_id, attempt_id, *, outcome, answer="", client_correct=None, note="",
+                    server_correct=None):
+    """Settle one issued attempt and apply its streak/coin effect.
+
+    outcome: 'correct' | 'wrong' | 'unanswered' | 'skipped' | 'neutral'.
+    Used by /api/streak, the read-aloud ASR endpoint and corrections.
+    Runs in one transaction (user row FOR UPDATE, then attempt FOR UPDATE)
+    and commits. Idempotent: an attempt that is no longer 'issued' is
+    returned as stored and changes nothing.
+    """
+    if outcome not in ATTEMPT_OUTCOMES:
+        raise ValueError(f"bad outcome: {outcome}")
+    user = db.execute(
+        """SELECT id, coins, recognition_streak, writing_streak,
+                  recognition_coins_awarded, writing_coins_awarded
+           FROM users WHERE id = %s FOR UPDATE""",
+        (user_id,),
+    ).fetchone()
+    if not user:
+        db.rollback()
+        return {"error": "用户不存在", "_http_status": 404}
+    att = db.execute(
+        "SELECT * FROM question_attempts WHERE id = %s AND user_id = %s FOR UPDATE",
+        (attempt_id, user_id),
+    ).fetchone() if attempt_id else None
+    if not att:
+        db.commit()
+        return _stale_streak_payload(user)
+
+    streak_type = att["streak_type"] if att["streak_type"] in _STREAK_COLS else "recognition"
+    streak_col, awarded_col, unanswered_col = _STREAK_COLS[streak_type]
+    is_writing = streak_type == "writing"
+    streak_before = user[streak_col] or 0
+    awarded_before = user[awarded_col] or 0
+
+    if att["status"] != "issued":
+        db.commit()
+        meta = att.get("meta") or {}
+        return _streak_payload(
+            att=att, user=user, streak=streak_before, awarded=awarded_before,
+            coins=user["coins"], coins_earned=0,
+            eligibility={"eligible": bool(att["coin_eligible"]), "message": ALREADY_ANSWERED_MESSAGE},
+            status=att["status"], effect=att["streak_effect"], server_correct=att["server_correct"],
+            message=ALREADY_ANSWERED_MESSAGE, note=att["note"], replayed=True,
+            original_coins_earned=meta.get("coins_earned", 0) if isinstance(meta, dict) else 0,
+        )
+
+    eligibility = _attempt_coin_eligibility(db, user_id, att)
+    coin_eligible = bool(eligibility.get("eligible"))
+    if server_correct is None:
+        if outcome == "correct":
+            server_correct = True
+        elif outcome in ("wrong", "unanswered", "skipped"):
+            server_correct = False
+    notes = [n for n in [note] if n]
+    message = ""
+    effect = "none"
+    if outcome == "neutral":
+        effect = "none"
+    elif not coin_eligible:
+        # Out-of-range practice neither increments nor resets the streak.
+        effect = "none"
+        message = eligibility.get("message", "")
+    elif outcome == "correct":
+        day_start, day_end = _local_day_bounds()
+        dup = db.execute(
+            """SELECT 1 FROM question_attempts
+               WHERE user_id = %s AND streak_type = %s AND item_key = %s
+                 AND streak_effect = '+1'
+                 AND answered_at >= %s AND answered_at < %s
+                 AND id <> %s
+               LIMIT 1""",
+            (user_id, att["streak_type"], att["item_key"], day_start, day_end, att["id"]),
+        ).fetchone()
+        if dup:
+            effect = "none"
+            message = DAILY_DUP_MESSAGE
+            notes.append("daily_dup")
+        else:
+            effect = "+1"
+    else:
+        effect = "reset"
+
+    coins_earned = 0
+    new_streak = streak_before
+    new_awarded = awarded_before
+    coins = user["coins"]
+    if effect == "+1":
+        new_streak = streak_before + 1
+        total_at_streak = calc_streak_coins(new_streak, is_writing, db)
+        # *_coins_awarded is a high-water mark: a milestone is paid once per climb.
+        coins_earned = max(0, total_at_streak - awarded_before)
+        new_awarded = max(awarded_before, total_at_streak)
+        row = db.execute(
+            psycopg.sql.SQL(
+                "UPDATE users SET {streak} = %s, {awarded} = %s, {unanswered} = 0, coins = coins + %s "
+                "WHERE id = %s RETURNING coins"
+            ).format(
+                streak=psycopg.sql.Identifier(streak_col),
+                awarded=psycopg.sql.Identifier(awarded_col),
+                unanswered=psycopg.sql.Identifier(unanswered_col),
+            ),
+            (new_streak, new_awarded, coins_earned, user_id),
+        ).fetchone()
+        coins = row["coins"]
+        if coins_earned > 0:
+            db.execute(
+                "INSERT INTO coin_transactions (user_id, amount, source, mode, grade, details) VALUES (%s, %s, %s, %s, %s, %s)",
+                (user_id, coins_earned, "homework" if att["source"] == "homework" else "game",
+                 att["mode"], att["grade"],
+                 f"连对 {new_streak} 次 · {'写字' if is_writing else '认字'} · 题#{att['id']}"),
+            )
+    elif effect == "reset":
+        new_streak = 0
+        new_awarded = 0
+        db.execute(
+            psycopg.sql.SQL("UPDATE users SET {streak} = 0, {awarded} = 0, {unanswered} = 0 WHERE id = %s").format(
+                streak=psycopg.sql.Identifier(streak_col),
+                awarded=psycopg.sql.Identifier(awarded_col),
+                unanswered=psycopg.sql.Identifier(unanswered_col),
+            ),
+            (user_id,),
+        )
+
+    note_text = ",".join(notes)
+    db.execute(
+        """UPDATE question_attempts
+           SET status = %s, answered_at = now(), user_answer = %s,
+               client_correct = %s, server_correct = %s, coin_eligible = %s,
+               streak_effect = %s, streak_before = %s, streak_after = %s,
+               awarded_before = %s, note = %s,
+               meta = COALESCE(meta, '{}'::jsonb) || %s
+           WHERE id = %s""",
+        (
+            outcome, ("" if answer is None else str(answer))[:200], client_correct, server_correct,
+            coin_eligible, effect, streak_before, new_streak, awarded_before, note_text,
+            Jsonb({"coins_earned": coins_earned}), att["id"],
+        ),
+    )
+    db.commit()
+    user = dict(user)
+    user[streak_col] = new_streak
+    return _streak_payload(
+        att=att, user=user, streak=new_streak, awarded=new_awarded, coins=coins,
+        coins_earned=coins_earned, eligibility=eligibility, status=outcome, effect=effect,
+        server_correct=server_correct, message=message, note=note_text,
+    )
+
+
+@app.route("/api/streak", methods=["POST"])
+def streak_update():
+    """Report the answer to one server-issued question attempt.
+
+    Body: {attempt_id, correct, answer, unanswered?, skipped?}. The server
+    judges the answer itself; a report without attempt_id (stale client)
+    changes nothing.
+    """
+    if "user_id" not in session:
+        return jsonify({"error": "未登录"}), 401
+    user_id = session["user_id"]
+    if _rate_limited(f"streak:{user_id}", 400, 600):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    db = get_db()
+    attempt_id = _parse_attempt_id(data.get("attempt_id"))
+    if not attempt_id:
+        user = db.execute(
+            "SELECT coins, recognition_streak, writing_streak FROM users WHERE id = %s",
+            (user_id,),
+        ).fetchone()
+        if not user:
+            return jsonify({"error": "用户不存在"}), 404
+        payload = _stale_streak_payload(user, str(data.get("mode") or ""))
+        payload["legacy"] = True
+        return jsonify(payload)
+
+    att = db.execute(
+        "SELECT id, mode, expected FROM question_attempts WHERE id = %s AND user_id = %s",
+        (attempt_id, user_id),
+    ).fetchone()
+    client_correct = data.get("correct") is True
+    answer = data.get("answer")
+    answer = "" if answer is None else str(answer)[:200]
+    note = ""
+    server_correct = None
+    if not att:
+        outcome = "neutral"
+    elif att["mode"] == "read_aloud":
+        # Only the server ASR endpoint may settle read-aloud attempts.
+        outcome = "neutral"
+        note = "read_aloud_requires_asr"
+    elif data.get("unanswered") is True:
+        outcome = "unanswered"
+    elif data.get("skipped") is True:
+        outcome = "skipped"
+    else:
+        verdict = _judge_answer(att["expected"], att["mode"], answer)
+        server_correct = verdict
+        if client_correct:
+            if verdict is True:
+                outcome = "correct"
+            else:
+                # Never penalise a client/server parity difference.
+                outcome = "neutral"
+                note = "judge_mismatch"
+        else:
+            outcome = "wrong"
+            if verdict is True:
+                note = "client_wrong_server_right"
+    result = _settle_attempt(
+        db, user_id, attempt_id, outcome=outcome, answer=answer,
+        client_correct=client_correct, note=note, server_correct=server_correct,
+    )
+    if att and att["mode"] == "read_aloud" and not result.get("replayed"):
+        result["message"] = result.get("message") or READ_ALOUD_STREAK_MESSAGE
+    status = result.pop("_http_status", None)
+    if status:
+        return jsonify(result), status
+    return jsonify(result)
 
 
 @app.route("/api/shop")
@@ -4220,7 +4984,9 @@ def shop_api():
 def shop_buy():
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
-    data = request.get_json(force=True, silent=True) or {}
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
 
     db = get_db()
     spent_coins = data.get("coins")
@@ -4240,12 +5006,20 @@ def shop_buy():
         return jsonify({"error": f"请选择 {COINS_PER_GAME_MINUTE} 的倍数金币"}), 400
     minutes = spent_coins // COINS_PER_GAME_MINUTE
 
-    user = db.execute("SELECT coins, game_minutes FROM users WHERE id = %s", (session["user_id"],)).fetchone()
-    if user["coins"] < spent_coins:
+    # Check and deduct in one statement so concurrent buys cannot overspend.
+    user = db.execute(
+        """UPDATE users SET coins = coins - %s
+           WHERE id = %s AND coins >= %s
+           RETURNING coins, game_minutes""",
+        (spent_coins, session["user_id"], spent_coins),
+    ).fetchone()
+    if not user:
+        db.rollback()
+        exists = db.execute("SELECT 1 FROM users WHERE id = %s", (session["user_id"],)).fetchone()
+        if not exists:
+            return jsonify({"error": "用户不存在，请重新登录"}), 401
         return jsonify({"error": "金币不足"}), 400
 
-    db.execute("UPDATE users SET coins = coins - %s WHERE id = %s",
-               (spent_coins, session["user_id"]))
     tx = db.execute(
         """INSERT INTO coin_transactions (user_id, amount, source, details)
            VALUES (%s, %s, 'shop', %s)
@@ -4253,7 +5027,7 @@ def shop_buy():
         (session["user_id"], -spent_coins, f"兑换 {minutes} 分钟游戏时间"),
     ).fetchone()
     tx_created_at = tx["created_at"]
-    exchange_date = tx_created_at.date().isoformat() if hasattr(tx_created_at, "date") else str(tx_created_at)[:10]
+    exchange_date = _today_str()
     db.execute(
         """INSERT INTO exchange_records
            (user_id, exchange_date, coins, minutes, source_transaction_id, created_at)
@@ -4275,7 +5049,7 @@ def shop_buy():
         ),
     )
     db.commit()
-    new_coins = user["coins"] - spent_coins
+    new_coins = user["coins"]
     new_minutes = user["game_minutes"]
     return jsonify({
         "ok": True,
@@ -4295,9 +5069,38 @@ def homework_page():
     return render_template("homework.html", username=session["username"])
 
 
+HOMEWORK_LOCK_NAMESPACE = 91
+
+
+@contextmanager
+def _user_homework_lock(db, user_id):
+    """Serialize per-user homework changes (today's assignment creation,
+    submit/plan advance, plan edits, attempt issuing) across workers.
+
+    Session-level advisory lock (two-key form, so it can't collide with
+    init_db's single-key lock). It survives the intermediate commits these
+    code paths make and is released explicitly (and on disconnect).
+    """
+    key = int(user_id or 0)
+    db.execute("SELECT pg_advisory_lock(%s, %s)", (HOMEWORK_LOCK_NAMESPACE, key))
+    try:
+        yield
+    except BaseException:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise
+    finally:
+        try:
+            db.execute("SELECT pg_advisory_unlock(%s, %s)", (HOMEWORK_LOCK_NAMESPACE, key))
+        except Exception:
+            pass
+
+
 def _get_or_create_today_assignments(db, user_id):
     """Get or auto-create today's assignments for a user."""
-    today = date.today().isoformat()
+    today = _today_str()
 
     plans = _active_homework_plans(db, user_id)
     if not plans:
@@ -4447,15 +5250,16 @@ def homework_today():
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
     db = get_db()
-    assignments = _get_or_create_today_assignments(db, session["user_id"])
+    with _user_homework_lock(db, session["user_id"]):
+        assignments = _get_or_create_today_assignments(db, session["user_id"])
     plan_infos = [_homework_plan_info(p) for p in _active_homework_plans(db, session["user_id"])]
     plan_info = plan_infos[0] if plan_infos else None
     # Check if there are wrong answers from previous days needing review
-    today = date.today().isoformat()
+    today = _today_str()
     review_items = db.execute(
-        """SELECT DISTINCT ON (character, mode) character, pinyin, words, grade, mode, review_count
+        f"""SELECT DISTINCT ON (character, mode) character, pinyin, words, grade, mode, review_count
            FROM wrong_answers
-           WHERE user_id = %s AND DATE(created_at) < %s
+           WHERE user_id = %s AND {_local_date_sql('created_at')} < %s
            ORDER BY character, mode, review_count ASC, created_at DESC""",
         (session["user_id"], today),
     ).fetchall()
@@ -4493,6 +5297,11 @@ def homework_book_review_restart():
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
     db = get_db()
+    with _user_homework_lock(db, session["user_id"]):
+        return _homework_book_review_restart_locked(db)
+
+
+def _homework_book_review_restart_locked(db):
     plan = db.execute(
         """SELECT * FROM homework_plans
            WHERE user_id = %s AND active = 1 AND mode = 'book_review'
@@ -4506,7 +5315,7 @@ def homework_book_review_restart():
     if not _book_review_plan_completed(plan):
         return jsonify({"error": "该册还没有复习完，完成后才能重新开始"}), 400
 
-    today = date.today().isoformat()
+    today = _today_str()
     db.execute(
         """DELETE FROM daily_assignments
            WHERE user_id = %s AND date = %s AND mode = 'book_review'
@@ -4540,12 +5349,18 @@ def homework_review_submit():
     """Mark review items as reviewed after completing review quiz."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
-    data = request.get_json()
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
     items = data.get("items", [])
+    if not isinstance(items, list):
+        items = []
     db = get_db()
     delete_all = data.get("delete_all", False)
-    today = date.today().isoformat()
+    today = _today_str()
     for item in items:
+        if not isinstance(item, dict):
+            continue
         character = item.get("character", "")
         mode = item.get("mode", "")
         if delete_all:
@@ -4557,7 +5372,7 @@ def homework_review_submit():
         else:
             # Pre-homework review: only delete old wrong answers (before today)
             db.execute(
-                "DELETE FROM wrong_answers WHERE user_id = %s AND character = %s AND mode = %s AND DATE(created_at) < %s",
+                f"DELETE FROM wrong_answers WHERE user_id = %s AND character = %s AND mode = %s AND {_local_date_sql('created_at')} < %s",
                 (session["user_id"], character, mode, today),
             )
     db.commit()
@@ -4675,6 +5490,31 @@ def homework_start(assignment_id):
             questions.append(q)
         random.shuffle(questions)
 
+    # One server-issued attempt per question. A restart of the same
+    # assignment reuses the attempts already issued for the same
+    # (mode, item) -- answered ones stay answered, so replays are neutral.
+    with _user_homework_lock(db, session["user_id"]):
+        existing_attempts = db.execute(
+            """SELECT id, mode, item_key, status FROM question_attempts
+               WHERE user_id = %s AND assignment_id = %s AND source = 'homework'
+               ORDER BY id""",
+            (session["user_id"], assignment_id),
+        ).fetchall()
+        reusable = {}
+        for row in existing_attempts:
+            reusable.setdefault((row["mode"], row["item_key"]), []).append(row)
+        for idx, q in enumerate(questions):
+            pool = reusable.get((q["mode"], _attempt_item_key(q)))
+            if pool:
+                row = pool.pop(0)
+                q["attempt_id"] = row["id"]
+                q["attempt_status"] = row["status"]
+            else:
+                _issue_attempt(db, session["user_id"], q, source="homework", grade=grade,
+                               assignment_id=assignment_id, question_index=idx)
+                q["attempt_status"] = "issued"
+        db.commit()
+
     # Check for saved progress
     saved = assignment.get("saved_progress", "") or ""
     saved_data = None
@@ -4693,8 +5533,43 @@ def homework_start(assignment_id):
         "total": len(questions),
     }
     if saved_data:
+        _attach_attempts_to_saved_questions(db, session["user_id"], assignment_id, questions, saved_data)
         resp["saved_progress"] = saved_data
     return jsonify(resp)
+
+
+def _attach_attempts_to_saved_questions(db, user_id, assignment_id, questions, saved_data):
+    """Saved progress stores the client's question list. Make every saved
+    question carry this assignment's attempt for the same item (progress
+    saved before attempts existed, or with foreign ids, gets fixed here)."""
+    saved_questions = saved_data.get("questions") if isinstance(saved_data, dict) else None
+    if not isinstance(saved_questions, list):
+        return
+    by_key = {}
+    for q in questions:
+        by_key.setdefault((q.get("mode"), _attempt_item_key(q)), []).append(q.get("attempt_id"))
+    rows = db.execute(
+        "SELECT id, status FROM question_attempts WHERE user_id = %s AND assignment_id = %s AND source = 'homework'",
+        (user_id, assignment_id),
+    ).fetchall()
+    status_by_id = {r["id"]: r["status"] for r in rows}
+    used = {_parse_attempt_id(sq.get("attempt_id")) for sq in saved_questions if isinstance(sq, dict)}
+    for sq in saved_questions:
+        if not isinstance(sq, dict):
+            continue
+        current = _parse_attempt_id(sq.get("attempt_id"))
+        if current not in status_by_id:
+            # Same item listed twice gets distinct attempts in order; extra
+            # copies (client retries) share the first one.
+            ids = by_key.get((sq.get("mode"), _attempt_item_key(sq))) or []
+            free = [i for i in ids if i not in used]
+            current = free[0] if free else (ids[0] if ids else None)
+            used.add(current)
+        if current:
+            sq["attempt_id"] = current
+            sq["attempt_status"] = status_by_id.get(current, "issued")
+        else:
+            sq.pop("attempt_id", None)
 
 
 @app.route("/api/homework/preview/<int:assignment_id>")
@@ -4812,61 +5687,144 @@ def homework_preview(assignment_id):
             })
 
     random.shuffle(questions)
+    # Preview attempts are issued so every report carries an attempt_id;
+    # settlement always treats source='preview' as neutral (预习不计连击).
+    for idx, q in enumerate(questions):
+        _issue_attempt(db, session["user_id"], q, source="preview", grade=grade,
+                       assignment_id=assignment_id, question_index=idx)
+    db.commit()
     return jsonify({
         "assignment_id": assignment_id,
         "grade": grade,
         "lesson_num": lesson_num,
         "questions": questions,
         "total": len(questions),
+        "streak_counted": False,
+        "streak_message": PREVIEW_STREAK_MESSAGE,
     })
+
+
+def _int_or(value, default=0):
+    if isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _grade_lesson_pos(grade, lesson):
+    if grade not in GRADE_ORDER:
+        return None
+    return (GRADE_ORDER.index(grade), _int_or(lesson, 0))
 
 
 @app.route("/api/homework/submit", methods=["POST"])
 def homework_submit():
-    """Submit completed homework assignment results."""
+    """Submit completed homework assignment results.
+
+    The assignment is claimed atomically (pending -> completed); only the
+    request that wins the claim advances the plan and records wrong items.
+    Repeated/concurrent submits return already_completed and change nothing.
+    """
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
 
-    data = request.get_json()
-    assignment_id = data.get("assignment_id")
-    total_questions = data.get("total_questions", 0)
-    correct_answers = data.get("correct_answers", 0)
-    try:
-        time_spent = int(data.get("time_spent", 0) or 0)
-    except (TypeError, ValueError):
-        time_spent = 0
-    time_spent = max(0, min(time_spent, 12 * 60 * 60))
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    assignment_id = _int_or(data.get("assignment_id"), 0)
+    if assignment_id <= 0:
+        return jsonify({"error": "参数错误"}), 400
+    total_questions = max(0, min(_int_or(data.get("total_questions"), 0), 500))
+    correct_answers = max(0, min(_int_or(data.get("correct_answers"), 0), total_questions))
+    time_spent = max(0, min(_int_or(data.get("time_spent", 0) or 0, 0), 12 * 60 * 60))
     wrong_item_list = data.get("wrong_items", [])
     if not isinstance(wrong_item_list, list):
         wrong_item_list = []
-    wrong_items = json.dumps(wrong_item_list, ensure_ascii=False)
+    wrong_item_list = [item for item in wrong_item_list if isinstance(item, dict)][:500]
 
     db = get_db()
+    with _user_homework_lock(db, session["user_id"]):
+        body, status = _homework_submit_locked(
+            db, session["user_id"], assignment_id, total_questions,
+            correct_answers, time_spent, wrong_item_list,
+        )
+    return jsonify(body), status
+
+
+def _homework_submit_locked(db, user_id, assignment_id, total_questions, correct_answers,
+                            time_spent, wrong_item_list):
     assignment = db.execute(
         "SELECT * FROM daily_assignments WHERE id = %s AND user_id = %s",
-        (assignment_id, session["user_id"]),
+        (assignment_id, user_id),
     ).fetchone()
     if not assignment:
-        return jsonify({"error": "作业不存在"}), 404
+        return {"error": "作业不存在"}, 404
 
-    # Update assignment
-    db.execute(
+    def _pending_count():
+        row = db.execute(
+            "SELECT COUNT(*) as cnt FROM daily_assignments WHERE user_id = %s AND date = %s AND status != 'completed'",
+            (user_id, _today_str()),
+        ).fetchone()
+        return row["cnt"]
+
+    if assignment["status"] != "pending":
+        db.commit()
+        return {
+            "ok": True,
+            "already_completed": True,
+            "coins_earned": 0,
+            "all_done": _pending_count() == 0,
+            "next_assignment": None,
+            "book_review_completed": False,
+        }, 200
+
+    # Server-side sanity checks against the issued attempts.
+    stats = db.execute(
+        """SELECT COUNT(*) AS total,
+                  COUNT(*) FILTER (WHERE status <> 'issued') AS answered
+           FROM question_attempts
+           WHERE user_id = %s AND assignment_id = %s AND source = 'homework'""",
+        (user_id, assignment_id),
+    ).fetchone()
+    if total_questions <= 0 or (stats["total"] > 0 and stats["answered"] == 0):
+        db.rollback()
+        return {"error": "还没有作答，不能提交"}, 400
+    if stats["total"] > 0:
+        total_questions = min(total_questions, stats["total"])
+        correct_answers = min(correct_answers, total_questions)
+    wrong_items = json.dumps(wrong_item_list, ensure_ascii=False)
+
+    claimed = db.execute(
         """UPDATE daily_assignments
            SET status = 'completed', total_questions = %s, correct_answers = %s,
                time_spent = %s, wrong_items = %s, saved_progress = '',
                completed_at = CURRENT_TIMESTAMP
-           WHERE id = %s""",
-        (total_questions, correct_answers, time_spent, wrong_items, assignment_id),
-    )
+           WHERE id = %s AND user_id = %s AND status = 'pending'
+           RETURNING id""",
+        (total_questions, correct_answers, time_spent, wrong_items, assignment_id, user_id),
+    ).fetchone()
+    if not claimed:
+        db.rollback()
+        return {
+            "ok": True,
+            "already_completed": True,
+            "coins_earned": 0,
+            "all_done": _pending_count() == 0,
+            "next_assignment": None,
+            "book_review_completed": False,
+        }, 200
 
     asn_mode = assignment["mode"] if "mode" in assignment.keys() else "by_lesson"
-    # Advance the plan pointer if this assignment was completed for the first
-    # time. Repeated assignments keep the plan where it is.
+    # Advance the plan pointer only for the request that claimed the
+    # assignment, and never move it backwards (a leftover assignment from an
+    # older plan must not skip the new plan's lesson).
     plan = db.execute(
         "SELECT * FROM homework_plans WHERE user_id = %s AND active = 1 AND mode = %s ORDER BY id DESC LIMIT 1",
-        (session["user_id"], asn_mode),
+        (user_id, asn_mode),
     ).fetchone()
-    first_completion = bool(plan and assignment["status"] == "pending")
+    first_completion = bool(plan)
     book_review_completed = False
     if first_completion:
         if asn_mode == "book_review":
@@ -4874,12 +5832,14 @@ def homework_submit():
                 assignment["grade"], assignment["lesson_num"], assignment["type"]
             )
             target_day = next_day or BOOK_REVIEW_COMPLETE_DAY
-            if assignment["type"] == "recognition":
-                db.execute("UPDATE homework_plans SET recognition_lesson = %s WHERE id = %s",
-                           (target_day, plan["id"]))
-            else:
-                db.execute("UPDATE homework_plans SET writing_lesson = %s WHERE id = %s",
-                           (target_day, plan["id"]))
+            day_col = "recognition_lesson" if assignment["type"] == "recognition" else "writing_lesson"
+            if target_day > _int_or(plan[day_col], 1):
+                if assignment["type"] == "recognition":
+                    db.execute("UPDATE homework_plans SET recognition_lesson = %s WHERE id = %s",
+                               (target_day, plan["id"]))
+                else:
+                    db.execute("UPDATE homework_plans SET writing_lesson = %s WHERE id = %s",
+                               (target_day, plan["id"]))
             synced_plan = db.execute(
                 "SELECT * FROM homework_plans WHERE id = %s", (plan["id"],)
             ).fetchone()
@@ -4894,8 +5854,17 @@ def homework_submit():
                 base_grade = plan["writing_grade"] or plan["grade"]
                 current_lesson = plan["writing_lesson"]
 
-            next_grade, next_ln = find_next_lesson_across_grades(base_grade, current_lesson + 1, content_key)
-            if next_grade and next_ln:
+            next_grade, next_ln = find_next_lesson_across_grades(
+                assignment["grade"], _int_or(assignment["lesson_num"], 0) + 1, content_key)
+            pos_next = _grade_lesson_pos(next_grade, next_ln) if next_grade else None
+            pos_cur = _grade_lesson_pos(base_grade, current_lesson)
+            if pos_next is None or pos_cur is None:
+                # Unknown book order: keep the previous behaviour.
+                next_grade, next_ln = find_next_lesson_across_grades(base_grade, current_lesson + 1, content_key)
+                advance = bool(next_grade and next_ln)
+            else:
+                advance = pos_next > pos_cur
+            if advance:
                 if assignment["type"] == "recognition":
                     db.execute("UPDATE homework_plans SET recognition_lesson = %s, recognition_grade = %s WHERE id = %s",
                                (next_ln, next_grade, plan["id"]))
@@ -4912,23 +5881,23 @@ def homework_submit():
         assignment_mode=asn_mode,
     )
     for idx, item in enumerate(wrong_item_list):
-        item_mode = item.get("mode", "")
-        item_words = item.get("words", "")
+        item_mode = _string_value(item.get("mode", ""))
+        item_words = _string_value(item.get("words", ""))
         if item_mode != "dictation_handwrite":
             item_words = _recognition_word_hint(
-                item.get("character", ""), item.get("pinyin", ""),
+                _string_value(item.get("character", "")), _string_value(item.get("pinyin", "")),
                 assignment["grade"], item_words,
             )
         db.execute(
             "INSERT INTO wrong_answers (user_id, character, pinyin, words, grade, mode) VALUES (%s, %s, %s, %s, %s, %s)",
-            (session["user_id"], item.get("character", ""), item.get("pinyin", ""),
+            (user_id, _string_value(item.get("character", "")), _string_value(item.get("pinyin", "")),
              item_words, assignment["grade"], item_mode),
         )
         payload = _wrong_item_payload(item, fallback_grade=assignment["grade"])
         event_key = f"homework:{assignment_id}:{idx}:{payload['character']}:{payload['mode']}"
         _insert_wrong_event(
             db,
-            session["user_id"],
+            user_id,
             item,
             source="homework",
             source_id=assignment_id,
@@ -4944,7 +5913,7 @@ def homework_submit():
     # Auto-create the next assignment if this was first completion.
     next_assignment = None
     if first_completion:
-        today = date.today().isoformat()
+        today = _today_str()
         # Re-read the updated plan to get the advanced grade/lesson
         updated_plan = db.execute(
             "SELECT * FROM homework_plans WHERE id = %s", (plan["id"],)
@@ -4971,15 +5940,19 @@ def homework_submit():
             has_content = bool(next_lessons.get(next_lesson, {}).get(content_key))
 
         if has_content and not (next_grade == assignment["grade"] and next_lesson == assignment["lesson_num"]):
-            # Check no duplicate for same type+grade+lesson today
+            # Check no duplicate pending/completed row for same type+grade+lesson today
             dup = db.execute(
                 "SELECT id FROM daily_assignments WHERE user_id = %s AND date = %s AND type = %s AND grade = %s AND lesson_num = %s AND mode = %s",
-                (session["user_id"], today, assignment["type"], next_grade, next_lesson, asn_mode),
+                (user_id, today, assignment["type"], next_grade, next_lesson, asn_mode),
             ).fetchone()
-            if not dup:
+            pending_same_type = db.execute(
+                "SELECT id FROM daily_assignments WHERE user_id = %s AND type = %s AND mode = %s AND status = 'pending' LIMIT 1",
+                (user_id, assignment["type"], asn_mode),
+            ).fetchone()
+            if not dup and not pending_same_type:
                 cur = db.execute(
                     "INSERT INTO daily_assignments (user_id, date, type, grade, lesson_num, mode) VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                    (session["user_id"], today, assignment["type"], next_grade, next_lesson, asn_mode),
+                    (user_id, today, assignment["type"], next_grade, next_lesson, asn_mode),
                 )
                 next_assignment = {
                     "id": cur.fetchone()["id"],
@@ -4991,22 +5964,13 @@ def homework_submit():
 
     db.commit()
 
-    # Check if both assignments for today are completed
-    today = date.today().isoformat()
-    pending = db.execute(
-        "SELECT COUNT(*) as cnt FROM daily_assignments WHERE user_id = %s AND date = %s AND status != 'completed'",
-        (session["user_id"], today),
-    ).fetchone()
-
-    all_done = pending["cnt"] == 0
-
-    return jsonify({
+    return {
         "ok": True,
         "coins_earned": coins_earned,
-        "all_done": all_done,
+        "all_done": _pending_count() == 0,
         "next_assignment": next_assignment,
         "book_review_completed": book_review_completed,
-    })
+    }, 200
 
 
 @app.route("/api/homework/save_progress", methods=["POST"])
@@ -5014,7 +5978,9 @@ def homework_save_progress():
     """Save partial homework progress so user can resume later."""
     if "user_id" not in session:
         return jsonify({"error": "未登录"}), 401
-    data = request.get_json()
+    data = request.get_json(force=True, silent=True)
+    if not isinstance(data, dict):
+        data = {}
     assignment_id = data.get("assignment_id")
     progress = data.get("progress")  # JSON string with currentIndex, correctCount, wrongItems, questions, timeElapsed
     if not assignment_id or progress is None:
@@ -5026,8 +5992,9 @@ def homework_save_progress():
     ).fetchone()
     if not assignment:
         return jsonify({"error": "作业不存在"}), 404
+    # A late (keepalive) save must not re-attach progress to a submitted assignment.
     db.execute(
-        "UPDATE daily_assignments SET saved_progress = %s WHERE id = %s",
+        "UPDATE daily_assignments SET saved_progress = %s WHERE id = %s AND status = 'pending'",
         (json.dumps(progress, ensure_ascii=False), assignment_id),
     )
     db.commit()
@@ -5078,7 +6045,7 @@ def homework_progress():
         })
 
     # Also include recent history (last 7 days)
-    week_ago = (date.today() - timedelta(days=7)).isoformat()
+    week_ago = (_today() - timedelta(days=7)).isoformat()
     history = db.execute(
         """SELECT date, type, grade, lesson_num, mode, status, total_questions, correct_answers, time_spent
            FROM daily_assignments WHERE user_id = %s AND date >= %s
@@ -5099,16 +6066,19 @@ def admin_homework_plan():
     mode = 'book_review' — recognition_lesson/writing_lesson are day numbers 1..7
                            (content comes from get_book_review_split)
     """
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     data = request.get_json(force=True, silent=True)
     if not data:
         return jsonify({"error": "无效的请求数据"}), 400
-    user_id = data.get("user_id")
+    try:
+        user_id = int(data.get("user_id"))
+        rec_lesson = int(data.get("recognition_lesson", 1) or 1)
+        wrt_lesson = int(data.get("writing_lesson", 1) or 1)
+    except (TypeError, ValueError):
+        return jsonify({"error": "参数无效"}), 400
     grade = data.get("grade", "")
-    rec_lesson = int(data.get("recognition_lesson", 1) or 1)
-    wrt_lesson = int(data.get("writing_lesson", 1) or 1)
     mode = data.get("mode", "by_lesson")
 
     if grade not in HOMEWORK_LESSONS:
@@ -5124,28 +6094,30 @@ def admin_homework_plan():
             return jsonify({"error": f"{grade} 共 {total_lessons} 课，课号需在 1-{total_lessons} 之间"}), 400
 
     db = get_db()
-    # Keep one active plan per mode, allowing by-lesson homework and book
-    # review homework to be assigned at the same time.
-    db.execute("UPDATE homework_plans SET active = 0 WHERE user_id = %s AND mode = %s", (user_id, mode))
-    # Delete today's pending assignments so new plan takes effect immediately
-    today = date.today().isoformat()
-    db.execute(
-        "DELETE FROM daily_assignments WHERE user_id = %s AND date = %s AND status = 'pending' AND mode = %s",
-        (user_id, today, mode),
-    )
-    # Create new plan with separate grade tracking for each type
-    db.execute(
-        "INSERT INTO homework_plans (user_id, grade, recognition_lesson, writing_lesson, recognition_grade, writing_grade, mode) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-        (user_id, grade, rec_lesson, wrt_lesson, grade, grade, mode),
-    )
-    db.commit()
+    with _user_homework_lock(db, user_id):
+        # Keep one active plan per mode, allowing by-lesson homework and book
+        # review homework to be assigned at the same time.
+        db.execute("UPDATE homework_plans SET active = 0 WHERE user_id = %s AND mode = %s", (user_id, mode))
+        # Delete pending assignments of this mode (today's and carried-over
+        # ones) so the new plan takes effect immediately.
+        today = _today_str()
+        db.execute(
+            "DELETE FROM daily_assignments WHERE user_id = %s AND date <= %s AND status = 'pending' AND mode = %s",
+            (user_id, today, mode),
+        )
+        # Create new plan with separate grade tracking for each type
+        db.execute(
+            "INSERT INTO homework_plans (user_id, grade, recognition_lesson, writing_lesson, recognition_grade, writing_grade, mode) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+            (user_id, grade, rec_lesson, wrt_lesson, grade, grade, mode),
+        )
+        db.commit()
     return jsonify({"ok": True})
 
 
 @app.route("/api/admin/homework/repeat", methods=["POST"])
 def admin_homework_repeat():
     """Repeat an assignment - create a copy for tomorrow with same lesson."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     data = request.get_json(force=True, silent=True)
@@ -5159,7 +6131,7 @@ def admin_homework_repeat():
         return jsonify({"error": "作业不存在"}), 404
 
     # Create repeat for tomorrow
-    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    tomorrow = (_today() + timedelta(days=1)).isoformat()
     asn_mode = assignment["mode"] if "mode" in assignment.keys() else "by_lesson"
     # Remove any existing assignment of same type and mode for tomorrow
     db.execute(
@@ -5194,11 +6166,11 @@ def admin_homework_repeat():
 @app.route("/api/admin/homework/overview")
 def admin_homework_overview():
     """Get all users' homework status for admin."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()
-    today = date.today().isoformat()
+    today = _today_str()
 
     users = db.execute("SELECT id, username FROM users").fetchall()
     result = []
@@ -5245,12 +6217,12 @@ def admin_homework_overview():
 @app.route("/api/admin/user/<int:user_id>/daily_log")
 def admin_user_daily_log(user_id):
     """Get daily activity log for a user (homework + game sessions)."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()
     days = int(request.args.get("days", 14))
-    start_date = (date.today() - timedelta(days=days)).isoformat()
+    start_date = (_today() - timedelta(days=days)).isoformat()
 
     # Homework records
     hw_rows = db.execute(
@@ -5262,20 +6234,20 @@ def admin_user_daily_log(user_id):
 
     # Game session records (scores)
     game_rows = db.execute(
-        """SELECT DATE(created_at) as date, grade, mode, total_questions, correct_answers, score
-           FROM scores WHERE user_id = %s AND DATE(created_at) >= %s
+        f"""SELECT {_local_date_sql('created_at')} as date, grade, mode, total_questions, correct_answers, score
+           FROM scores WHERE user_id = %s AND {_local_date_sql('created_at')} >= %s
            ORDER BY created_at DESC""",
         (user_id, start_date),
     ).fetchall()
 
     # Coin transactions per day+source (for "每日记录" coin column)
     coin_rows = db.execute(
-        """SELECT DATE(created_at) as date, source,
+        f"""SELECT {_local_date_sql('created_at')} as date, source,
                   COALESCE(SUM(CASE WHEN amount > 0 THEN amount ELSE 0 END), 0) as earned,
                   COALESCE(SUM(CASE WHEN amount < 0 THEN -amount ELSE 0 END), 0) as spent
            FROM coin_transactions
-           WHERE user_id = %s AND DATE(created_at) >= %s
-           GROUP BY DATE(created_at), source""",
+           WHERE user_id = %s AND {_local_date_sql('created_at')} >= %s
+           GROUP BY {_local_date_sql('created_at')}, source""",
         (user_id, start_date),
     ).fetchall()
     exchange_rows = db.execute(
@@ -5330,7 +6302,7 @@ def admin_user_daily_log(user_id):
 @app.route("/api/admin/user/<int:user_id>/game_usage_records", methods=["POST"])
 def admin_add_game_usage_record(user_id):
     """Add a manual game usage record for a user."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     data = request.get_json(silent=True) or {}
@@ -5342,7 +6314,7 @@ def admin_add_game_usage_record(user_id):
         minutes = 0
 
     if not usage_date:
-        usage_date = date.today().isoformat()
+        usage_date = _today_str()
     try:
         datetime.strptime(usage_date, "%Y-%m-%d")
     except ValueError:
@@ -5373,7 +6345,7 @@ def admin_add_game_usage_record(user_id):
 @app.route("/api/admin/user/<int:user_id>/game_usage_records/<int:record_id>", methods=["DELETE"])
 def admin_void_game_usage_record(user_id, record_id):
     """Void a game usage record; balance is restored only when it had affected it."""
-    if not session.get("is_admin"):
+    if not _is_admin():
         return jsonify({"error": "无管理员权限"}), 403
 
     db = get_db()

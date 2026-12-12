@@ -66,6 +66,11 @@ python app.py
 
 The application starts on `http://localhost:5000` by default.
 
+Optional environment variables:
+
+- `APP_TZ` (default `America/New_York`): the time zone that defines "today" for homework, wrong-answer review and the daily streak de-duplication. The server's own clock zone (UTC on EC2) is not used for this.
+- `TRUST_PROXY=1`: set this when the app runs behind nginx (or another proxy that sets `X-Forwarded-For`), so the per-IP rate limits see the real client address instead of `127.0.0.1`. Leave it unset when clients connect directly.
+
 ### First-time Setup
 
 1. Open the app and register a student account
