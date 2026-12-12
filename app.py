@@ -1840,6 +1840,9 @@ def init_db():
         )
     """)
     db.execute("ALTER TABLE question_attempts ADD COLUMN IF NOT EXISTS meta JSONB NOT NULL DEFAULT '{}'::jsonb")
+    # 看字读音: server-side ASR tries per attempt (never kept in the cookie session).
+    db.execute("ALTER TABLE question_attempts ADD COLUMN IF NOT EXISTS asr_tries INTEGER NOT NULL DEFAULT 0")
+    db.execute("ALTER TABLE question_attempts ADD COLUMN IF NOT EXISTS asr_log JSONB NOT NULL DEFAULT '[]'::jsonb")
     db.execute("CREATE INDEX IF NOT EXISTS idx_qa_user_issued ON question_attempts(user_id) WHERE status = 'issued'")
     db.execute("CREATE INDEX IF NOT EXISTS idx_qa_user_item ON question_attempts(user_id, streak_type, item_key, answered_at)")
     db.execute("CREATE INDEX IF NOT EXISTS idx_qa_assignment ON question_attempts(assignment_id)")
@@ -3996,6 +3999,12 @@ def question():
             return jsonify(result), 400
         if (result.get("answer") or result.get("question")) not in avoid:
             break
+    if mode == "read_aloud":
+        result = _prefer_gradable_read_aloud(
+            result, avoid,
+            lambda: (_generate_lesson_question(grade, mode, lesson_nums) if lesson_nums
+                     else _generate_question(grade, mode)),
+        )
 
     db = get_db()
     _issue_attempt(db, session["user_id"], result, source="game", grade=grade)
@@ -4930,9 +4939,15 @@ def streak_update():
     if not att:
         outcome = "neutral"
     elif att["mode"] == "read_aloud":
-        # Only the server ASR endpoint may settle read-aloud attempts.
-        outcome = "neutral"
-        note = "read_aloud_requires_asr"
+        # Only the server ASR endpoint may judge read-aloud answers. A skip or
+        # unanswered exit still breaks the streak while server ASR can grade
+        # this question (otherwise the mode is practice-only).
+        leaving = data.get("unanswered") is True or data.get("skipped") is True
+        if leaving and _read_aloud_attempt_gradable(att["expected"]):
+            outcome = "unanswered" if data.get("unanswered") is True else "skipped"
+        else:
+            outcome = "neutral"
+            note = "read_aloud_requires_asr"
     elif data.get("unanswered") is True:
         outcome = "unanswered"
     elif data.get("skipped") is True:
@@ -6397,35 +6412,250 @@ def tts():
     return Response(audio_data, mimetype="audio/mpeg")
 
 
+# ---------------------------------------------------------------------------
+# 看字读音 (read_aloud): server-side ASR (asr.py, Vosk + closed grammar).
+# Only /api/asr/read_aloud can settle a read_aloud attempt as correct or
+# wrong. The tries of an attempt are kept on its question_attempts row
+# (asr_tries, asr_log), never in the client-held cookie session.
+# ---------------------------------------------------------------------------
+import asr as _asr  # noqa: E402
+import logging as _logging  # noqa: E402
+
+_asr_log = _logging.getLogger("hanzi_game.asr")
+
+READ_ALOUD_ASR_MESSAGES = {
+    "correct": "读对了！",
+    "correct_after_miss": "读对了！刚才没读准，这题不计连击",
+    "practice_correct": "读对了！这个字只做练习，不计连击",
+    "tone_retry": "声调再注意一下，听一听再读一次",
+    "tone_final": "声调还不太对，这题不计连击",
+    "wrong_retry": "再读一次",
+    "wrong_final": "读错了",
+    "miss_final": "还没读准，这题不计连击",
+    "unclear_retry": "没听清，请只读这一个字",
+    "unclear_final": "没听清，这题不计连击",
+    "too_many_tries": "这题不计连击",
+    "unsupported": "这个字暂不支持朗读评测，不计连击",
+    "no_speech": "没听到声音，请大声一点再读",
+}
+_READ_ALOUD_LOG_MAX = 20
+
+
+def _read_aloud_target(expected):
+    expected = expected or {}
+    char = str(expected.get("answer_char") or expected.get("question") or "")
+    return char, str(expected.get("answer") or "")
+
+
+def _read_aloud_gradable(char, pinyin):
+    """True when server ASR is available and can grade (char, pinyin) fairly."""
+    checker = _asr.get_checker()
+    if checker is None or not char or not pinyin:
+        return False
+    try:
+        return checker.gradable(char, pinyin)
+    except Exception:
+        _asr_log.exception("read-aloud grammar failed for %s %s", char, pinyin)
+        return False
+
+
+def _read_aloud_attempt_gradable(expected):
+    return _read_aloud_gradable(*_read_aloud_target(expected))
+
+
+def _prefer_gradable_read_aloud(result, avoid, regenerate):
+    """With server ASR on, prefer questions its grammar can grade fairly
+    (some 多音字 / neutral-tone pairs cannot); they stay as practice."""
+    if "error" in result or _asr.get_checker() is None:
+        return result
+    fallback = None
+    candidate = result
+    for i in range(20):
+        if "error" in candidate:
+            break
+        if _read_aloud_gradable(candidate.get("answer_char") or candidate.get("question"), candidate.get("answer")):
+            if (candidate.get("answer") or candidate.get("question")) not in avoid:
+                candidate["asr_gradable"] = True
+                return candidate
+            fallback = fallback or candidate
+        if i < 19:
+            candidate = regenerate()
+    chosen = fallback or result
+    chosen["asr_gradable"] = fallback is not None
+    return chosen
+
+
+@app.route("/api/asr/status")
+def asr_status():
+    st = _asr.status()
+    return jsonify({
+        "available": st["available"],
+        "engine": st["engine"],
+        "max_seconds": st["max_seconds"],
+        "reason": st.get("reason", ""),
+    })
+
+
+def _read_aloud_replay(db, user_id, attempt_id):
+    """Stored result of an attempt that is no longer open (changes nothing)."""
+    result = _settle_attempt(db, user_id, attempt_id, outcome="neutral")
+    result.pop("_http_status", None)
+    result.update({"final": True, "verdict": None})
+    return result
+
+
+@app.route("/api/asr/read_aloud", methods=["POST"])
+def asr_read_aloud():
+    """Grade one recorded reading of a read_aloud attempt.
+
+    multipart/form-data: audio (WAV, 16 kHz mono s16le, <= 6 s), attempt_id.
+    The target comes from the attempt row. Non-final tries return
+    {final: false, verdict, asr_message}; a final try settles the attempt
+    through _settle_attempt and returns its streak payload as well.
+    """
+    if "user_id" not in session:
+        return jsonify({"error": "未登录"}), 401
+    user_id = session["user_id"]
+    if _rate_limited(f"asr:{user_id}", 40, 60):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
+    length = request.content_length
+    if length is None or length > _asr.MAX_UPLOAD_BYTES:
+        return jsonify({"error": "录音太长"}), 413
+    checker = _asr.get_checker()
+    if checker is None:
+        return jsonify({"error": "朗读评测暂不可用", "available": False}), 503
+
+    attempt_id = _parse_attempt_id(request.form.get("attempt_id"))
+    db = get_db()
+    att = db.execute(
+        "SELECT id, mode, status, expected FROM question_attempts WHERE id = %s AND user_id = %s",
+        (attempt_id, user_id),
+    ).fetchone() if attempt_id else None
+    if not att or att["mode"] != "read_aloud":
+        return jsonify({"error": STALE_CLIENT_MESSAGE, "stale": True}), 409
+    if att["status"] != "issued":
+        return jsonify(_read_aloud_replay(db, user_id, attempt_id)), 409
+
+    upload = request.files.get("audio")
+    if upload is None:
+        return jsonify({"error": "缺少录音"}), 400
+    raw = upload.read(_asr.MAX_UPLOAD_BYTES + 1)
+    if len(raw) > _asr.MAX_UPLOAD_BYTES:
+        return jsonify({"error": "录音太长"}), 413
+    try:
+        pcm = _asr.read_wav(raw)
+    except ValueError as e:
+        return jsonify({"error": f"录音格式有误：{e}"}), 400
+
+    char, pinyin = _read_aloud_target(att["expected"])
+    voiced = _asr.voiced_ms(pcm)
+    base_payload = {"attempt_id": attempt_id, "target_pinyin": pinyin, "voiced_ms": voiced}
+    if voiced < _asr.MIN_VOICED_MS:
+        # Silence is not a try: nothing to settle, nothing to count.
+        base_payload.update({
+            "verdict": "no_speech", "final": False, "counted": False,
+            "asr_message": READ_ALOUD_ASR_MESSAGES["no_speech"],
+        })
+        return jsonify(base_payload)
+    try:
+        r = checker.check(pcm, char, pinyin)
+    except Exception:
+        _asr_log.exception("read-aloud decode failed (attempt %s)", attempt_id)
+        return jsonify({"error": "朗读评测出错，请再读一次", "available": True}), 503
+
+    # Same lock order as _settle_attempt: user row, then attempt row.
+    db.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
+    row = db.execute(
+        "SELECT status, asr_tries, asr_log FROM question_attempts WHERE id = %s AND user_id = %s FOR UPDATE",
+        (attempt_id, user_id),
+    ).fetchone()
+    if not row or row["status"] != "issued":
+        db.rollback()
+        return jsonify(_read_aloud_replay(db, user_id, attempt_id)), 409
+    history = [e for e in (row["asr_log"] or []) if isinstance(e, dict) and e.get("counted")]
+    current = {"v": r["verdict"], "py": r["heard_pinyin"]}
+    if r["verdict"] == "unsupported":
+        final, outcome, reason = True, "neutral", "unsupported"
+    else:
+        final, outcome, reason = _asr.decide(history, current, r["gradable"])
+    entry = {
+        "v": r["verdict"], "py": r["heard_pinyin"], "heard": r["heard"], "counted": True,
+        "reason": reason, "voiced_ms": voiced, "decode_ms": r.get("decode_ms"),
+        "gradable": r["gradable"], "at": _now().isoformat(timespec="seconds"),
+    }
+    db.execute(
+        """UPDATE question_attempts
+           SET asr_tries = asr_tries + 1,
+               asr_log = CASE WHEN jsonb_array_length(asr_log) < %s THEN asr_log || %s ELSE asr_log END
+           WHERE id = %s""",
+        (_READ_ALOUD_LOG_MAX, Jsonb([entry]), attempt_id),
+    )
+    base_payload.update({
+        "verdict": r["verdict"], "heard_pinyin": r["heard_pinyin"], "final": final,
+        "counted": True, "reason": reason, "tries": (row["asr_tries"] or 0) + 1,
+        "gradable": r["gradable"], "decode_ms": r.get("decode_ms"),
+        "asr_message": READ_ALOUD_ASR_MESSAGES.get(reason, ""),
+    })
+    if not final:
+        db.commit()
+        return jsonify(base_payload)
+    result = _settle_attempt(
+        db, user_id, attempt_id, outcome=outcome,
+        answer=r["heard_pinyin"] or r["heard"] or "",
+        note=f"asr:{reason}",
+        server_correct=(r["verdict"] == "correct") if r["gradable"] else None,
+    )
+    http_status = result.pop("_http_status", None)
+    if http_status:
+        return jsonify(result), http_status
+    result.update(base_payload)
+    return jsonify(result)
+
+
 @app.route("/api/check_pronunciation", methods=["POST"])
 def check_pronunciation():
-    """Check if recognized text matches target pronunciation.
+    """Practice-only check of browser (Web Speech) transcripts, used when
+    server ASR is unavailable. Tone-aware; never touches the streak.
 
-    Compares by pinyin (tone-insensitive) so homophones are accepted.
-    E.g., recognizing 顶 for target 鼎 (both dǐng) → correct.
-    Uses pypinyin for comprehensive character coverage beyond curriculum.
+    Body: {recognized: [alternatives], attempt_id}. The target comes from the
+    read_aloud attempt (legacy clients may still send target_pinyin).
     """
-    import pypinyin
-
+    if "user_id" not in session:
+        return jsonify({"error": "未登录"}), 401
+    user_id = session["user_id"]
+    if _rate_limited(f"pron:{user_id}", 60, 60):
+        return jsonify({"error": "请求过于频繁，请稍后再试"}), 429
     data = request.get_json(force=True, silent=True)
-    if not data:
+    if not isinstance(data, dict):
         return jsonify({"error": "无效的请求数据"}), 400
+    recognized = data.get("recognized")
+    if isinstance(recognized, str):
+        recognized = [recognized]
+    if not isinstance(recognized, list):
+        recognized = []
+    recognized = [str(t)[:40] for t in recognized[:3] if isinstance(t, (str, int, float))]
 
-    recognized_texts = data.get("recognized", [])  # list of alternatives
-    target_pinyin = data.get("target_pinyin", "")   # e.g. "dǐng"
-
-    target_base = _strip_tone(target_pinyin.lower())
-
-    for text in recognized_texts:
-        for ch in text:
-            # Get all possible pinyin readings for this character
-            readings = pypinyin.pinyin(ch, style=pypinyin.Style.TONE, heteronym=True)
-            if readings and readings[0]:
-                for py in readings[0]:
-                    if _strip_tone(py.lower()) == target_base:
-                        return jsonify({"correct": True, "matched": ch, "pinyin": py})
-
-    return jsonify({"correct": False})
+    char, pinyin = "", ""
+    attempt_id = _parse_attempt_id(data.get("attempt_id"))
+    if attempt_id:
+        att = get_db().execute(
+            "SELECT mode, expected FROM question_attempts WHERE id = %s AND user_id = %s",
+            (attempt_id, user_id),
+        ).fetchone()
+        if att and att["mode"] == "read_aloud":
+            char, pinyin = _read_aloud_target(att["expected"])
+    if not pinyin:
+        pinyin = str(data.get("target_pinyin") or "")[:12]
+        char = str(data.get("target_char") or "")[:1]
+    if not pinyin:
+        return jsonify({"error": "缺少题目"}), 400
+    result = _asr.judge_transcripts(recognized, char, pinyin, char in MULTI_PINYIN)
+    result["correct"] = result["verdict"] == "correct"
+    result["matched"] = result["heard"]
+    result["pinyin"] = result["heard_pinyin"]
+    result["target_pinyin"] = pinyin
+    result["practice"] = True
+    return jsonify(result)
 
 
 if __name__ == "__main__":

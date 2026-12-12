@@ -19,6 +19,7 @@ A web-based Chinese character learning application for elementary school student
 - **听音选字** — hear pronunciation via TTS, pick the correct character
 - **给汉字注音** — see a character, handwrite its pinyin
 - **看拼音写词语** — see pinyin, handwrite the compound word
+- **看字读音** — see a character and read it aloud; graded on the server (see "Read-aloud speech checking" below)
 
 ### Handwriting Recognition
 - Canvas-based stroke input with touch and mouse support
@@ -70,6 +71,33 @@ Optional environment variables:
 
 - `APP_TZ` (default `America/New_York`): the time zone that defines "today" for homework, wrong-answer review and the daily streak de-duplication. The server's own clock zone (UTC on EC2) is not used for this.
 - `TRUST_PROXY=1`: set this when the app runs behind nginx (or another proxy that sets `X-Forwarded-For`), so the per-IP rate limits see the real client address instead of `127.0.0.1`. Leave it unset when clients connect directly.
+
+### Read-aloud speech checking (看字读音)
+
+The browser records one utterance (16 kHz WAV) and the server checks it with
+[Vosk](https://alphacephei.com/vosk/) against a small per-question list of
+candidate readings (the target, its other 多音字 readings, the other tones and
+confusable syllables). Only this server check can add to or break the coin
+streak. Without it the mode falls back to the browser's speech recognition as
+practice (no streak), or shows "朗读评测暂不可用".
+
+Setup on the server (Ubuntu):
+
+```bash
+cd ~/hanzi_game && git pull
+<venv>/bin/pip install -r requirements-asr.txt        # vosk wheels exist for x86_64 and aarch64
+mkdir -p models && cd models
+wget https://alphacephei.com/vosk/models/vosk-model-small-cn-0.22.zip
+unzip vosk-model-small-cn-0.22.zip && rm vosk-model-small-cn-0.22.zip
+sudo systemctl restart hanzi_game.service
+curl -s https://<host>/api/asr/status                 # expect "available": true
+```
+
+- `READ_ALOUD_ASR` (default `vosk`): set `off` to disable server checking.
+- `VOSK_MODEL_DIR` (default `<repo>/models/vosk-model-small-cn-0.22`). `models/` is git-ignored.
+- Memory: each gunicorn worker loads the model (about 110 MB) on its first read-aloud request. Check `free -m` and the worker count; on a 1 GB instance with several workers add swap. Do not use the large `vosk-model-cn` (GBs of RAM).
+- The microphone only works over https (or localhost).
+- Each attempt's tries (verdict, heard pinyin) are kept in `question_attempts.asr_log` for calibration.
 
 ### First-time Setup
 
